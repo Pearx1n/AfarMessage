@@ -3,14 +3,14 @@
 # 彼信 · AfarMessage
 
 **跨越设备的极简节点式安卓消息中继与自动化工具**  
-**Android 7.0 ~ 16（API 24+）· 无需 Root · 纯 JVM 零原生库 · Ente 极简风格**
+**Android 7.0 ~ 16（API 24+）· 无需 Root · 纯 JVM 零原生库 · 极简卡片式设计**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-158A5D.svg)](LICENSE)
 [![Android](https://img.shields.io/badge/Android-7.0%20~%2016%20(API%2024+)-3DDC84.svg)](https://developer.android.com)
 [![Release](https://img.shields.io/github/v/release/Pearx1n/AfarMessage?color=158A5D&label=Download%20APK)](https://github.com/Pearx1n/AfarMessage/releases/latest)
-[![Wiki](https://img.shields.io/badge/Docs-详细组件文档-0A5236.svg)](docs/wiki/Home.md)
+[![Wiki](https://img.shields.io/badge/Wiki-详细组件文档-0A5236.svg)](https://github.com/Pearx1n/AfarMessage/wiki)
 
-[立即下载 APK](https://github.com/Pearx1n/AfarMessage/releases/latest) · [完整组件文档 (Wiki)](docs/wiki/Home.md) · [提交建议 / Issue](https://github.com/Pearx1n/AfarMessage/issues)
+[立即下载 APK](https://github.com/Pearx1n/AfarMessage/releases/latest) · [完整组件文档 (Wiki)](https://github.com/Pearx1n/AfarMessage/wiki) · [提交建议 / Issue](https://github.com/Pearx1n/AfarMessage/issues)
 
 </div>
 
@@ -20,7 +20,7 @@
 
 传统安卓转发工具往往界面繁杂、匹配字段难记，面对“长通知被系统截断”“多条件与或非组合”“截取后插入自定义内容再转发”“局域网远程唤醒”“跨应用盯屏监控”等场景时力不从心。
 
-**彼信 (AfarMessage)** 将 **Ente Auth 级极简交互**、**米家式 4 段智能编排** 与 **达芬奇式自由积木加工** 融为一体，无需 Root，全面兼容近十年 32/64 位安卓机型，一部闲置旧机即可变身 7×24 小时可靠的消息中继与自动化中枢。
+**彼信 (AfarMessage)** 将 **极简卡片式交互**、**4 段式智能编排** 与 **段内自由积木加工** 融为一体，无需 Root，全面兼容近十年 32/64 位安卓机型，一部闲置旧机即可变身 7×24 小时可靠的消息中继与自动化中枢。
 
 ---
 
@@ -40,7 +40,7 @@
 
 ## 🚀 核心能力一览
 
-### 1. 4 段式米家智能逻辑 + 段内自由积木
+### 1. 4 段式智能编排 + 段内自由积木
 大框架从上到下固定 **① 卡片信息 → ② 如果（触发+匹配） → ③ 内容加工 → ④ 就执行**，段内积木可任意增删、上下移动、替换与旁路跳过：
 - **规则优先级与级联**：每张卡片拥有独立序号（如 `#10`、`#20`），按序号顺序匹配；默认命中即停，亦可开启「命中后继续向后匹配」。
 - **多来源「或」触发**：单张卡片可同时勾选 `App 通知`、`长消息全文抓取`、`短信`、`来电`；目标应用支持带真实图标的搜索多选。
@@ -73,7 +73,7 @@
 - **局域网网页控制台**：手机端一键开启内置 HTTP 服务，同局域网电脑浏览器直接可视化编排节点、试跑规则与管理通道。
 
 ### 4. 极简交互、可靠守护与数据流转
-- **Ente Auth 风格 UI**：极夜黑 OLED / 纯净白 / 跟随系统三主题；支持 `宽卡片 / 中卡片 / 窄列表 / 双列` 切换；左滑锁定/解锁、右滑开盖垃圾桶删除（50% 阈值震动反馈）、内置回收站画中画恢复；触发时播放 **T3 双层平直光潮动画**；支持「性能模式（关闭动画）」与「后台隐藏（最近任务隐身）」。
+- **极简卡片式 UI**：极夜黑 OLED / 纯净白 / 跟随系统三主题；支持 `宽卡片 / 中卡片 / 窄列表 / 双列` 切换；左滑锁定/解锁、右滑开盖垃圾桶删除（50% 阈值震动反馈）、内置回收站画中画恢复；触发时播放 **T3 双层平直光潮动画**；支持「性能模式（关闭动画）」与「后台隐藏（最近任务隐身）」。
 - **高可靠守护与报告**：切回自动体检全部权限（支持小米 MIUI/澎湃 OS `AppOps` 自动识别自启动状态）；支持低电量预警、服务断开/权限撤回告警（可指定接收通道）、外部心跳上报、实时内存/CPU/性能压力监控与 **日 / 周 / 月运行报告**。
 - **双向 DSL 与配置迁移**：支持单张卡片导入导出（`.afarc`）、全局配置备份恢复（`.afarm`）以及双向规范代码行（DSL）粘贴生成规则；内置 **GitHub Releases 自动检查更新**。
 
@@ -106,12 +106,12 @@ gradle assembleRelease
 
 项目 Wiki 已按模块与组件逐一拆解编写，欢迎按需查阅：
 
-- [🏠 文档首页与整体架构](docs/wiki/Home.md)
-- [01 · 快速上手、权限引导与各机型保活](docs/wiki/01-快速上手与权限引导.md)
-- [02 · 四段式编排与全部 16 个组件参数详解](docs/wiki/02-四段式编排与全部组件详解.md)
-- [03 · 9 大推送通道配置与多收件人指南](docs/wiki/03-推送通道配置大全.md)
-- [04 · 局域网唤醒 (WoL)、123木头人盯屏、Rhino JS 与网页控制台](docs/wiki/04-局域网唤醒-盯屏与定时脚本.md)
-- [05 · 进程守护、运行报告、DSL 规范与导入导出](docs/wiki/05-进程守护-数据报告与导入导出.md)
+- [🏠 Wiki 首页与整体架构](https://github.com/Pearx1n/AfarMessage/wiki)
+- [01 · 快速上手、权限引导与各机型保活](https://github.com/Pearx1n/AfarMessage/wiki/01-快速上手与权限引导)
+- [02 · 四段式编排与全部 17 个组件参数详解](https://github.com/Pearx1n/AfarMessage/wiki/02-四段式编排与全部组件详解)
+- [03 · 9 大推送通道配置与多收件人指南](https://github.com/Pearx1n/AfarMessage/wiki/03-推送通道配置大全)
+- [04 · 局域网唤醒 (WoL)、123木头人盯屏、Rhino JS 与网页控制台](https://github.com/Pearx1n/AfarMessage/wiki/04-局域网唤醒-盯屏与定时脚本)
+- [05 · 进程守护、运行报告、DSL 规范与导入导出](https://github.com/Pearx1n/AfarMessage/wiki/05-进程守护-数据报告与导入导出)
 
 ---
 
