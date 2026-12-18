@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">彼信</string>
+    <string name="notification_listener_label">彼信 · 通知监听服务</string>
+    <string name="accessibility_service_label">彼信 · 无障碍与自动签到服务</string>
+    <string name="accessibility_service_desc">用于读取企业微信等长通知完整正文，以及执行用户自定义的每日自动签到脚本。本服务完全在本地运行，不上传任何隐私数据。</string>
+</resources>

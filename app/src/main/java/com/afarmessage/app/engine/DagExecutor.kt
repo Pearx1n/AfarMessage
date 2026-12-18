@@ -1,0 +1,558 @@
+package com.afarmessage.app.engine
+
+import com.afarmessage.app.AfarMessageApp
+import com.afarmessage.app.data.ConfigRepository
+import com.afarmessage.app.model.*
+import com.afarmessage.app.service.DeviceTelemetry
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+object DagExecutor {
+    // key = flowId:md5 -> timestamp
+    private val dedupCache = ConcurrentHashMap<String, Long>()
+    // key = flowId:nodeId -> count
+    private val statCounters = ConcurrentHashMap<String, Int>()
+
+    suspend fun dispatchIncoming(message: IncomingMessage) {
+        val cfg = ConfigRepository.config.value
+        // Evaluate enabled flows strictly in ascending ruleOrder (#10 -> #20 -> #30)
+        val matchedFlows = cfg.flows
+            .filter { flow ->
+                if (!flow.enabled) return@filter false
+                if (message.sourceType !in flow.allSourceTypes()) return@filter false
+                if (message.sourceType == SourceType.APP_NOTIFICATION || message.sourceType == SourceType.APP_FULLTEXT) {
+                    if (flow.targetPackages.isNotEmpty() && !flow.targetPackages.contains(message.packageName)) return@filter false
+                }
+                if (message.sourceType == SourceType.SMS || message.sourceType == SourceType.CALL) {
+                    val sf = flow.safeSimFilter().uppercase()
+                    if (sf == "SIM1" && !(message.simSlotIndex == 0 || message.simSlot.contains("卡1") || message.simSlot.contains("SIM1", true))) return@filter false
+                    if (sf == "SIM2" && !(message.simSlotIndex == 1 || message.simSlot.contains("卡2") || message.simSlot.contains("SIM2", true))) return@filter false
+                }
+                if (message.sourceType == SourceType.CALL) {
+                    val allowedCalls = flow.safeCallEventTypes()
+                    if (allowedCalls.isNotEmpty() && message.callEventType != null && message.callEventType !in allowedCalls) return@filter false
+                }
+                true
+            }
+            .sortedBy { it.ruleOrder }
+
+        for (flow in matchedFlows) {
+            val result = execute(flow, message, dryRun = false)
+            if (result.passed) {
+                ConfigRepository.incrementFlowCount(flow.id)
+                val logCat = when (message.sourceType) {
+                    SourceType.SMS -> "SMS"
+                    SourceType.CALL -> "CALL"
+                    SourceType.SCHEDULE -> "SCRIPT"
+                    else -> "APP"
+                }
+                ConfigRepository.addLog(
+                    LogEntry(
+                        category = logCat,
+                        title = "#${flow.ruleOrder} ${flow.name} → ${result.sentChannels.joinToString(", ").ifBlank { "完成" }}",
+                        detail = "${result.finalTitle}\n${result.finalBody.take(180)}",
+                        success = true,
+                        rawMessage = message.body
+                    )
+                )
+                // Switch ACL stop-on-match unless continueOnMatch is explicitly enabled!
+                if (!flow.continueOnMatch) break
+            }
+        }
+    }
+
+    suspend fun execute(flow: FlowPipeline, message: IncomingMessage, dryRun: Boolean = false): PipelineRunResult {
+        val cfg = ConfigRepository.config.value
+        val traces = mutableListOf<NodeStepTrace>()
+        var currentTitle = message.title.ifBlank { message.body.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty().ifBlank { flow.name } }
+        var currentText = message.body
+        val telemetry = DeviceTelemetry.capture(AfarMessageApp.instance)
+        val vars = mutableMapOf(
+            "title" to currentTitle,
+            "sender" to message.sender.ifBlank { currentTitle },
+            "app" to message.appName.ifBlank { message.packageName },
+            "sim" to message.simSlot,
+            "call_type" to (message.callEventType?.label.orEmpty()),
+            "battery" to "${telemetry.batteryPercent}%${if (telemetry.isCharging) "(充电中)" else ""}",
+            "network" to telemetry.networkType,
+            "signal" to telemetry.signalQuality,
+            "device_info" to telemetry.formatSummary(includeBattery = true, includeSignal = true),
+            "line1" to (message.body.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty().ifBlank { currentTitle })
+        )
+        val sentChannels = mutableListOf<String>()
+        var passed = true
+
+        // Partition leading condition nodes (Section ②) so conditionLogic == "ANY" (或) works cleanly
+        fun isConditionType(t: NodeType) = t in setOf(
+            NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT
+        )
+        val leadingCondCount = flow.nodes.takeWhile { isConditionType(it.type) }.size
+        val condNodes = flow.nodes.take(leadingCondCount)
+        val restNodes = flow.nodes.drop(leadingCondCount)
+        val isAnyMode = flow.safeConditionLogic().equals("ANY", ignoreCase = true)
+
+        fun evalPattern(rawPattern: String, haystack: String): Boolean {
+            val v = cfg.keywords.firstOrNull { it.id == rawPattern || it.name == rawPattern }?.value ?: rawPattern
+            if (v.isBlank()) return true
+            return when {
+                v.startsWith("/") && v.lastIndexOf('/') > 0 -> compileRegex(v).containsMatchIn(haystack)
+                v.contains("*") -> {
+                    val rx = Regex(v.split("*").joinToString(".*") { Regex.escape(it) }, setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                    rx.containsMatchIn(haystack)
+                }
+                else -> haystack.contains(v, ignoreCase = true)
+            }
+        }
+
+        fun runConditionNode(node: FlowNode): Pair<Boolean, Boolean> {
+            // returns Pair(nodePassed, forceHardDropForIgnore)
+            val inputSnapshot = currentText
+            if (node.bypassed) {
+                traces.add(NodeStepTrace(node.id, node.label, node.type, "BYPASS", inputSnapshot, currentText, "已旁路跳过"))
+                return true to false
+            }
+            return when (node.type) {
+                NodeType.FILTER_TAGS -> {
+                    val haystack = "$currentTitle\n$currentText"
+                    val matchAction = node.params["matchAction"].orEmpty().uppercase()
+                    val singleExpr = node.params["expr"].orEmpty().trim()
+                    if (matchAction.isNotBlank() && singleExpr.isNotBlank()) {
+                        val terms = splitCsv(singleExpr)
+                        val hit = when (matchAction) {
+                            "EXACT" -> terms.any { term ->
+                                val v = cfg.keywords.firstOrNull { it.id == term || it.name == term }?.value ?: term
+                                currentText.trim().equals(v.trim(), ignoreCase = true) || currentTitle.trim().equals(v.trim(), ignoreCase = true)
+                            }
+                            else -> terms.any { evalPattern(it, haystack) }
+                        }
+                        when (matchAction) {
+                            "IGNORE" -> {
+                                if (hit) {
+                                    traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "命中忽略词，直接丢弃: $singleExpr"))
+                                    false to true
+                                } else {
+                                    traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "未命中忽略词，放行"))
+                                    true to false
+                                }
+                            }
+                            "NOT" -> {
+                                if (hit) {
+                                    traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "反向匹配未通过(包含): $singleExpr"))
+                                    false to false
+                                } else {
+                                    traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "反向匹配通过(不包含 $singleExpr)"))
+                                    true to false
+                                }
+                            }
+                            "EXACT" -> {
+                                if (!hit) {
+                                    traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "全部匹配未通过(不完全等于): $singleExpr"))
+                                    false to false
+                                } else {
+                                    traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "全部匹配通过"))
+                                    true to false
+                                }
+                            }
+                            else -> { // PARTIAL
+                                if (!hit) {
+                                    traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "部分匹配未命中: $singleExpr"))
+                                    false to false
+                                } else {
+                                    traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "部分匹配命中: $singleExpr"))
+                                    true to false
+                                }
+                            }
+                        }
+                    } else {
+                        val allIds = splitCsv(node.params["all"])
+                        val anyIds = splitCsv(node.params["any"])
+                        val notIds = splitCsv(node.params["not"])
+                        val hitNot = notIds.firstOrNull { evalPattern(it, haystack) }
+                        if (hitNot != null) {
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "命中排除词: $hitNot"))
+                            return false to true
+                        }
+                        val missAll = allIds.firstOrNull { !evalPattern(it, haystack) }
+                        if (missAll != null) {
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "未命中必含词: $missAll"))
+                            return false to false
+                        }
+                        if (anyIds.isNotEmpty() && anyIds.none { evalPattern(it, haystack) }) {
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "未命中任一关键词"))
+                            return false to false
+                        }
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "关键词过滤通过"))
+                        true to false
+                    }
+                }
+                NodeType.FILTER_LOGIC -> {
+                    val haystack = "$currentTitle\n$currentText"
+                    val mustA = node.params["mustA"].orEmpty().trim()
+                    val mode = (node.params["mode"] ?: "OR").uppercase()
+                    val condB = node.params["condB"].orEmpty().trim()
+                    val condC = node.params["condC"].orEmpty().trim()
+                    val okA = evalPattern(mustA, haystack)
+                    val hasB = condB.isNotBlank()
+                    val hasC = condC.isNotBlank()
+                    val okBC = when {
+                        !hasB && !hasC -> true
+                        hasB && !hasC -> evalPattern(condB, haystack)
+                        !hasB && hasC -> evalPattern(condC, haystack)
+                        mode == "AND" -> evalPattern(condB, haystack) && evalPattern(condC, haystack)
+                        else -> evalPattern(condB, haystack) || evalPattern(condC, haystack)
+                    }
+                    if (!okA || !okBC) {
+                        val reason = if (!okA) "主条件 A ($mustA) 未满足" else "附加条件 ($condB $mode $condC) 未满足"
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", reason))
+                        false to false
+                    } else {
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "复合条件通过"))
+                        true to false
+                    }
+                }
+                NodeType.FILTER_REGEX -> {
+                    val rawPattern = node.params["pattern"].orEmpty()
+                    val invert = node.params["invert"] == "true"
+                    val matched = compileRegex(rawPattern).containsMatchIn("$currentTitle\n$currentText")
+                    val ok = if (invert) !matched else matched
+                    if (!ok) {
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "正则未通过: $rawPattern"))
+                        false to false
+                    } else {
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "正则匹配通过"))
+                        true to false
+                    }
+                }
+                NodeType.FILTER_DEDUP -> {
+                    val windowMin = node.params["windowMinutes"]?.toLongOrNull() ?: 10L
+                    val fieldKey = node.params["dedupField"].orEmpty().trim()
+                    val dedupTarget = when {
+                        fieldKey.equals("title", true) -> currentTitle
+                        fieldKey.isNotBlank() -> vars[fieldKey] ?: currentText.lines().firstOrNull { it.contains(fieldKey) } ?: currentText
+                        else -> currentText
+                    }
+                    val key = "${flow.id}:${md5(dedupTarget)}"
+                    val now = System.currentTimeMillis()
+                    val prev = dedupCache[key]
+                    if (!dryRun && prev != null && (now - prev) < windowMin * 60_000L) {
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "${windowMin}分钟内相同字段已去重"))
+                        false to true
+                    } else {
+                        if (!dryRun) dedupCache[key] = now
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "字段去重通过 (${fieldKey.ifBlank { "正文" }})"))
+                        true to false
+                    }
+                }
+                NodeType.STAT_COUNT -> {
+                    val counterKey = "${flow.id}:${node.id}"
+                    val nextCount = (statCounters[counterKey] ?: flow.todayCount) + 1
+                    if (!dryRun) statCounters[counterKey] = nextCount
+                    vars["count"] = nextCount.toString()
+                    val minThreshold = node.params["minThreshold"]?.toIntOrNull() ?: 1
+                    if (nextCount < minThreshold) {
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "当前第 $nextCount 次，未达阈值 $minThreshold"))
+                        false to false
+                    } else {
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "累计计数: $nextCount"))
+                        true to false
+                    }
+                }
+                else -> true to false
+            }
+        }
+
+        // Evaluate Section ② Condition Layer (AND vs OR)
+        if (condNodes.isNotEmpty()) {
+            val activeConds = condNodes.filterNot { it.bypassed }
+            if (isAnyMode && activeConds.isNotEmpty()) {
+                var anyPositivePassed = false
+                var hasPositiveCond = false
+                var hardDropped = false
+                for (cn in condNodes) {
+                    try {
+                        val isIgnoreOrDedup = cn.type == NodeType.FILTER_DEDUP || cn.params["matchAction"].equals("IGNORE", true)
+                        if (!isIgnoreOrDedup && !cn.bypassed) hasPositiveCond = true
+                        val (ok, hardDrop) = runConditionNode(cn)
+                        if (hardDrop) {
+                            hardDropped = true
+                            break
+                        }
+                        if (!isIgnoreOrDedup && ok && !cn.bypassed) anyPositivePassed = true
+                    } catch (e: Throwable) {
+                        hardDropped = true
+                        traces.add(NodeStepTrace(cn.id, cn.label, cn.type, "ERROR", currentText, currentText, e.message ?: e.toString()))
+                        break
+                    }
+                }
+                if (hardDropped || (hasPositiveCond && !anyPositivePassed)) {
+                    passed = false
+                }
+            } else {
+                for (cn in condNodes) {
+                    try {
+                        val (ok, _) = runConditionNode(cn)
+                        if (!ok) {
+                            passed = false
+                            break
+                        }
+                    } catch (e: Throwable) {
+                        passed = false
+                        traces.add(NodeStepTrace(cn.id, cn.label, cn.type, "ERROR", currentText, currentText, e.message ?: e.toString()))
+                        break
+                    }
+                }
+            }
+        }
+
+        if (!passed) {
+            return PipelineRunResult(flow.id, false, currentTitle, currentText, traces, sentChannels)
+        }
+
+        for (node in restNodes) {
+            val inputSnapshot = currentText
+            if (node.bypassed) {
+                traces.add(NodeStepTrace(node.id, node.label, node.type, "BYPASS", inputSnapshot, currentText, "已旁路跳过"))
+                continue
+            }
+
+            try {
+                when (node.type) {
+                    NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT -> {
+                        // Post-processing secondary filter inside Section ③!
+                        val (ok, _) = runConditionNode(node)
+                        if (!ok) {
+                            passed = false
+                            break
+                        }
+                    }
+
+                    NodeType.TEXT_TRUNCATE -> {
+                        val maxChars = node.params["maxChars"]?.toIntOrNull() ?: 0
+                        val maxLines = node.params["maxLines"]?.toIntOrNull() ?: 0
+                        val suffix = node.params["suffix"] ?: "..."
+                        var out = currentText
+                        if (maxLines > 0) {
+                            val lines = out.lines()
+                            if (lines.size > maxLines) out = lines.take(maxLines).joinToString("\n") + suffix
+                        }
+                        if (maxChars > 0 && out.length > maxChars) {
+                            out = out.take(maxChars) + suffix
+                        }
+                        currentText = out
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "已截断"))
+                    }
+
+                    NodeType.TEXT_SPLIT_JOIN -> {
+                        val splitBy = node.params["split"].orEmpty().replace("\\n", "\n")
+                        val joinBy = (node.params["join"] ?: "\\n").replace("\\n", "\n")
+                        val keepSep = node.params["keepSep"] == "true"
+                        val appendText = node.params["appendText"].orEmpty().replace("\\n", "\n")
+                        val exemptWords = splitCsv(node.params["exempt"])
+                        val trimLines = node.params["trim"] != "false"
+
+                        val processed = if (splitBy.isNotEmpty()) {
+                            // Apply per-line so exempt lines containing protected words remain untouched
+                            currentText.lines().joinToString("\n") { line ->
+                                if (exemptWords.any { ex -> line.contains(ex, ignoreCase = true) }) {
+                                    line
+                                } else {
+                                    val parts = line.split(splitBy).map { if (trimLines) it.trim() else it }.filter { it.isNotEmpty() }
+                                    val sepOut = if (keepSep) "$splitBy$joinBy" else joinBy
+                                    parts.joinToString(sepOut)
+                                }
+                            }
+                        } else {
+                            currentText.lines().map { if (trimLines) it.trim() else it }.filter { it.isNotEmpty() }.joinToString(joinBy)
+                        }
+                        currentText = if (appendText.isNotBlank()) {
+                            "$processed\n${renderTemplate(appendText, vars)}"
+                        } else processed
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "换行/追加完成"))
+                    }
+
+                    NodeType.TEXT_INSERT -> {
+                        val pos = (node.params["position"] ?: "end").lowercase() // start, end, after
+                        val anchor = node.params["anchor"].orEmpty()
+                        val content = renderTemplate(node.params["content"].orEmpty(), vars)
+                        currentText = when {
+                            content.isBlank() -> currentText
+                            pos == "start" -> "$content\n$currentText"
+                            pos == "after" && anchor.isNotBlank() && currentText.contains(anchor) -> {
+                                val idx = currentText.indexOf(anchor) + anchor.length
+                                currentText.substring(0, idx) + content + currentText.substring(idx)
+                            }
+                            else -> "$currentText\n$content"
+                        }
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "已插入内容 ($pos)"))
+                    }
+
+                    NodeType.TEXT_REGEX_REPLACE -> {
+                        val rawPattern = node.params["pattern"].orEmpty()
+                        val replace = (node.params["replace"].orEmpty()).replace("\\n", "\n")
+                        if (rawPattern.isNotBlank()) {
+                            val regex = compileRegex(rawPattern)
+                            currentText = regex.replace(currentText, replace)
+                        }
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "正则替换完成"))
+                    }
+
+                    NodeType.TEXT_REGEX_EXTRACT -> {
+                        val rawPattern = node.params["pattern"].orEmpty()
+                        val varName = node.params["name"]?.ifBlank { "extract" } ?: "extract"
+                        val groupIdx = node.params["group"]?.toIntOrNull() ?: 1
+                        val regex = compileRegex(rawPattern)
+                        val match = regex.find(currentText)
+                        val extracted = match?.groupValues?.getOrNull(groupIdx) ?: match?.value.orEmpty()
+                        vars[varName] = extracted
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "提取 $varName = $extracted"))
+                    }
+
+                    NodeType.TEXT_FIELD_EXTRACT -> {
+                        val fields = splitCsv(node.params["fields"])
+                        val lines = currentText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                        val firstLine = lines.firstOrNull().orEmpty()
+                        val outLines = mutableListOf<String>()
+                        if (firstLine.isNotEmpty()) outLines.add("告警标题：$firstLine")
+                        for (field in fields) {
+                            val hit = lines.firstOrNull { it.contains(field) }
+                            if (hit != null) {
+                                val idx = hit.indexOf(field)
+                                val rest = hit.substring(idx + field.length)
+                                    .replace(Regex("""^[\s:：]+"""), "")
+                                    .replace(Regex(""",\s*$"""), "")
+                                    .trim()
+                                if (rest.isNotEmpty()) {
+                                    outLines.add("$field：$rest")
+                                    vars[field] = rest
+                                }
+                            }
+                        }
+                        if (outLines.isNotEmpty()) currentText = outLines.joinToString("\n")
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "已抽取 ${outLines.size} 行"))
+                    }
+
+                    NodeType.FORMAT_TEMPLATE -> {
+                        vars["text"] = currentText
+                        val titleTpl = node.params["title"].orEmpty()
+                        val bodyTpl = node.params["body"].orEmpty()
+                        if (titleTpl.isNotBlank()) currentTitle = renderTemplate(titleTpl, vars)
+                        if (bodyTpl.isNotBlank()) currentText = renderTemplate(bodyTpl, vars)
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, "$currentTitle\n---\n$currentText", "模板组装完成"))
+                    }
+
+                    NodeType.JS_PROCESS -> {
+                        val globalTaskId = node.params["globalTaskId"].orEmpty()
+                        val script = if (globalTaskId.isNotBlank()) {
+                            cfg.jsTasks.firstOrNull { it.id == globalTaskId }?.script.orEmpty()
+                        } else {
+                            node.params["script"].orEmpty()
+                        }
+                        if (script.isNotBlank()) {
+                            val res = RhinoJsEngine.runScript(script, currentText, node.label)
+                            if (!res.success) throw IllegalStateException(res.error)
+                            if (res.output.isNotBlank()) currentText = res.output
+                        }
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "JS 执行完成"))
+                    }
+
+                    NodeType.ACTION_WOL -> {
+                        val devId = node.params["wolDeviceId"].orEmpty()
+                        val savedDev = cfg.wolDevices.firstOrNull { it.id == devId }
+                        val mac = savedDev?.mac ?: node.params["mac"].orEmpty().trim()
+                        val bcast = savedDev?.broadcastIp ?: node.params["broadcastIp"]?.ifBlank { "255.255.255.255" } ?: "255.255.255.255"
+                        val port = savedDev?.port ?: node.params["port"]?.toIntOrNull() ?: 9
+                        val devLabel = savedDev?.name ?: mac
+                        if (dryRun) {
+                            sentChannels.add("唤醒:$devLabel")
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "试跑 WoL 魔术包 → $devLabel ($mac)"))
+                        } else {
+                            val r = com.afarmessage.app.service.WolService.wake(mac, bcast, port)
+                            if (r.isFailure) throw r.exceptionOrNull()!!
+                            sentChannels.add("唤醒:$devLabel")
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, r.getOrDefault("已唤醒 $devLabel")))
+                        }
+                    }
+
+                    NodeType.ACTION_DISCARD -> {
+                        val silentLog = node.params["silentLog"] != "false"
+                        val tag = if (silentLog) "静默记日志(不推送)" else "已丢弃"
+                        sentChannels.add(tag)
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, tag))
+                    }
+
+                    NodeType.OUTPUT_CHANNEL -> {
+                        val channelIds = splitCsv(node.params["channelIds"])
+                        val incBattery = node.params["includeBattery"] == "true"
+                        val incSignal = node.params["includeSignal"] == "true"
+                        val deviceFooter = telemetry.formatSummary(incBattery, incSignal)
+                        val finalBodyToSend = if (deviceFooter.isNotBlank()) "$currentText\n\n$deviceFooter" else currentText
+
+                        val targets = cfg.channels.filter { it.enabled && (channelIds.contains(it.id) || channelIds.contains(it.name)) }
+                        if (dryRun) {
+                            sentChannels.addAll(targets.map { it.name })
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, finalBodyToSend, "试跑目标渠道: ${targets.joinToString { it.name }}"))
+                        } else {
+                            val results = coroutineScope {
+                                targets.map { ch ->
+                                    async {
+                                        val r = ChannelSender.send(ch, currentTitle, finalBodyToSend)
+                                        ch.name to r
+                                    }
+                                }.awaitAll()
+                            }
+                            val okNames = results.filter { it.second.isSuccess }.map { it.first }
+                            val failNotes = results.filter { it.second.isFailure }.map { "${it.first}:${it.second.exceptionOrNull()?.message}" }
+                            sentChannels.addAll(okNames)
+                            traces.add(
+                                NodeStepTrace(
+                                    node.id, node.label, node.type,
+                                    if (failNotes.isEmpty()) "PASS" else "ERROR",
+                                    currentText, finalBodyToSend,
+                                    "成功: ${okNames.joinToString()}" + if (failNotes.isNotEmpty()) " | 失败: ${failNotes.joinToString()}" else ""
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                passed = false
+                traces.add(NodeStepTrace(node.id, node.label, node.type, "ERROR", inputSnapshot, currentText, e.message ?: e.toString()))
+                break
+            }
+        }
+
+        return PipelineRunResult(flow.id, passed, currentTitle, currentText, traces, sentChannels)
+    }
+
+    private fun compileRegex(raw: String): Regex {
+        val trimmed = raw.trim()
+        val slashMatch = Regex("""^/(.*)/([imsgu]*)$""", RegexOption.DOT_MATCHES_ALL).find(trimmed)
+        if (slashMatch != null) {
+            val body = slashMatch.groupValues[1]
+            val flags = slashMatch.groupValues[2]
+            val opts = mutableSetOf<RegexOption>()
+            if ('i' in flags) opts.add(RegexOption.IGNORE_CASE)
+            if ('m' in flags) opts.add(RegexOption.MULTILINE)
+            if ('s' in flags) opts.add(RegexOption.DOT_MATCHES_ALL)
+            return Regex(body, opts)
+        }
+        return Regex(trimmed)
+    }
+
+    private fun renderTemplate(tpl: String, vars: Map<String, String>): String {
+        var out = tpl.replace("\\n", "\n")
+        vars.forEach { (k, v) -> out = out.replace("{{$k}}", v) }
+        return out
+    }
+
+    private fun splitCsv(raw: String?): List<String> =
+        raw.orEmpty().split(",", "\n").map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun md5(input: String): String {
+        val bytes = MessageDigest.getInstance("MD5").digest(input.toByteArray())
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+}

@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>彼信 · AfarMessage Studio</title>
+  <style>
+    :root { --bg:#000; --card:#121212; --card2:#18181b; --bd:rgba(255,255,255,0.09); --fg:#fff; --mut:#a1a1aa; --grn:#1DB954; --pine:#148258; --blu:#38BDF8; --amb:#F59E0B; --pur:#A855F7; --red:#EF4444; }
+    * { box-sizing:border-box; margin:0; padding:0; }
+    body { background:var(--bg); color:var(--fg); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-size:13px; height:100vh; display:flex; flex-direction:column; overflow:hidden; }
+    .top { height:52px; padding:0 18px; background:#09090b; border-bottom:1px solid var(--bd); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-shrink:0; }
+    .brand { display:flex; align-items:center; gap:10px; font-weight:700; font-size:15px; }
+    .logo { width:28px; height:28px; border-radius:8px; background:linear-gradient(135deg,#158A5D,#0A5236); display:grid; place-items:center; font-size:14px; }
+    .pill { padding:3px 10px; border-radius:999px; font-size:11px; background:rgba(29,185,84,0.14); color:var(--grn); font-family:ui-monospace,monospace; }
+    .shell { flex:1; display:grid; grid-template-columns:210px 1fr; overflow:hidden; min-height:0; }
+    .nav { background:#09090b; border-right:1px solid var(--bd); padding:12px; display:flex; flex-direction:column; gap:4px; overflow-y:auto; }
+    .nav-btn { display:flex; align-items:center; justify-content:space-between; padding:10px 12px; border-radius:10px; border:1px solid transparent; background:transparent; color:var(--mut); cursor:pointer; font-size:13px; text-align:left; width:100%; }
+    .nav-btn:hover { background:var(--card); color:var(--fg); }
+    .nav-btn.on { background:var(--card); border-color:var(--bd); color:var(--fg); font-weight:600; }
+    .nav-dot { width:7px; height:7px; border-radius:50%; background:var(--grn); display:none; }
+    .nav-btn.on .nav-dot { display:inline-block; }
+    .main { flex:1; overflow:hidden; display:flex; flex-direction:column; min-height:0; }
+    /* FIXED: Never use !important on display so inactive views stay strictly hidden! */
+    .view { display:none; flex:1; overflow:hidden; min-height:0; }
+    .view.on.studio-grid { display:grid; grid-template-columns:250px 1fr 350px; }
+    .view.on.pad-view { display:block; padding:20px; overflow-y:auto; }
+    .pane { background:#0a0a0c; border-right:1px solid var(--bd); padding:14px; overflow-y:auto; }
+    .pane-r { background:#0a0a0c; border-left:1px solid var(--bd); padding:14px; overflow-y:auto; }
+    .canvas { background-color:#000; background-image:radial-gradient(rgba(255,255,255,0.11) 1px, transparent 1px); background-size:22px 22px; padding:22px; overflow-y:auto; }
+    .card { background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:12px 14px; margin-bottom:10px; cursor:pointer; transition:border-color .18s; }
+    .card:hover, .card.sel { border-color:var(--grn); }
+    .card.pass { border-color:var(--grn); box-shadow:0 0 16px rgba(29,185,84,0.18); }
+    .card.drop { border-color:var(--red); box-shadow:0 0 16px rgba(239,68,68,0.22); }
+    .card.bypassed { opacity:.45; border-style:dashed; }
+    .row { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+    .btn { background:var(--card2); color:var(--fg); border:1px solid var(--bd); border-radius:8px; padding:6px 11px; cursor:pointer; font-size:12px; }
+    .btn:hover { border-color:var(--grn); }
+    .btn-g { background:var(--grn); color:#000; border:none; font-weight:600; }
+    .btn-r { background:rgba(239,68,68,0.15); color:#f87171; border-color:rgba(239,68,68,0.35); }
+    input, textarea, select { width:100%; background:#08080a; color:#f4f4f5; border:1px solid var(--bd); border-radius:8px; padding:8px 10px; font-size:12px; font-family:ui-monospace,monospace; margin-top:4px; margin-bottom:8px; }
+    label { font-size:11px; color:var(--mut); display:block; }
+    .arrow { text-align:center; color:#52525b; margin:-4px 0 6px; }
+    .sec-title { font-size:11px; color:var(--mut); text-transform:uppercase; letter-spacing:.06em; margin-bottom:8px; }
+    .tag { display:inline-block; padding:2px 8px; border-radius:999px; font-size:10px; font-weight:600; }
+    pre { background:#070709; border:1px solid var(--bd); border-radius:10px; padding:10px; font-size:11px; color:#d4d4d8; white-space:pre-wrap; max-height:180px; overflow-y:auto; }
+    .grid2 { display:grid; grid-template-columns:repeat(auto-fill, minmax(310px, 1fr)); gap:12px; }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <div class="brand">
+      <div class="logo">✈</div>
+      <span>彼信 · AfarMessage Studio</span>
+      <span class="pill" id="telPill">连接中...</span>
+    </div>
+    <div class="row">
+      <button class="btn" onclick="loadAll()">刷新状态</button>
+      <a class="btn" href="/api/config/export" download="AfarMessage-backup.afarm" style="text-decoration:none">导出 .afarm</a>
+      <button class="btn btn-g" onclick="runFlowTest()">▶ 试跑当前流程</button>
+    </div>
+  </div>
+
+  <div class="shell">
+    <aside class="nav">
+      <button class="nav-btn on" data-v="flows" onclick="switchView('flows')"><span>⚡ 节点流工作台</span><span class="nav-dot"></span></button>
+      <button class="nav-btn" data-v="channels" onclick="switchView('channels')"><span>📡 转发通道管理</span><span class="nav-dot"></span></button>
+      <button class="nav-btn" data-v="wol" onclick="switchView('wol')"><span>🔌 局域网唤醒</span><span class="nav-dot"></span></button>
+      <button class="nav-btn" data-v="watch" onclick="switchView('watch')"><span>🗿 123木头人</span><span class="nav-dot"></span></button>
+      <button class="nav-btn" data-v="keywords" onclick="switchView('keywords')"><span>🏷 关键词标签库</span><span class="nav-dot"></span></button>
+      <button class="nav-btn" data-v="scripts" onclick="switchView('scripts')"><span>📜 JS 脚本调试</span><span class="nav-dot"></span></button>
+      <button class="nav-btn" data-v="logs" onclick="switchView('logs')"><span>📋 实时分类日志</span><span class="nav-dot"></span></button>
+      <div style="margin-top:auto;padding-top:12px;border-top:1px solid var(--bd);font-size:11px;color:var(--mut)" id="permSummary"></div>
+    </aside>
+
+    <main class="main">
+      <!-- VIEW 1: DAVINCI NODE FLOW STUDIO -->
+      <section id="v-flows" class="view studio-grid on">
+        <div class="pane">
+          <div class="row" style="margin-bottom:8px;"><span class="sec-title" style="margin:0">ACL 规则流程</span><button class="btn" onclick="createFlow()">+ 新建</button></div>
+          <div id="flowList"></div>
+          <div class="sec-title" style="margin-top:14px;">+ 添加节点到末尾</div>
+          <div id="palette" style="display:flex;flex-wrap:wrap;gap:6px;"></div>
+        </div>
+
+        <div class="canvas">
+          <div class="row" style="max-width:580px;margin:0 auto 14px;">
+            <div>
+              <strong id="curFlowTitle" style="font-size:15px;">选择一条流程</strong>
+              <div style="font-size:11px;color:var(--mut);margin-top:2px;" id="curFlowSub"></div>
+            </div>
+            <div class="row">
+              <button class="btn" onclick="toggleContinueMatch()">切换 ACL 继续匹配</button>
+              <button class="btn" onclick="exportDsl()">导出规范代码</button>
+            </div>
+          </div>
+          <div id="nodeChain" style="max-width:580px;margin:0 auto;"></div>
+        </div>
+
+        <div class="pane-r">
+          <div id="nodeInspector"></div>
+          <div style="border-top:1px solid var(--bd);padding-top:12px;margin-top:8px;">
+            <label>试跑样本消息</label>
+            <textarea id="sampleMsg" rows="5">【服务器告警】CPU 使用率过高
+告警机房：示例机房A
+告警时间：2026-01-01 08:00:00
+alert_id: 1001,
+rule_code: demo-a1b2c3d4,</textarea>
+            <label>试跑输出结果</label>
+            <pre id="testPreview">点击右上角「▶ 试跑当前流程」</pre>
+          </div>
+          <div style="border-top:1px solid var(--bd);padding-top:12px;margin-top:12px;">
+            <label>彼信规范代码行 (DSL 导入 / 导出)</label>
+            <textarea id="dslBox" rows="6" placeholder="粘贴符合规范的 DSL 代码一键生成节点..."></textarea>
+            <div class="row"><button class="btn btn-g" onclick="importDsl()">导入生成节点</button><span id="dslStatus" style="font-size:11px;color:var(--grn)"></span></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: CHANNELS -->
+      <section id="v-channels" class="view pad-view">
+        <div class="row" style="margin-bottom:14px;"><h3>转发通道管理 (9 大平台)</h3><button class="btn btn-g" onclick="newChannel()">+ 新建通道</button></div>
+        <div class="grid2" id="channelGrid"></div>
+      </section>
+
+      <!-- VIEW 3: WOL & LAN SCANNER -->
+      <section id="v-wol" class="view pad-view">
+        <div class="row" style="margin-bottom:14px;">
+          <h3>⚡ 局域网扫描 & 设备唤醒 (WoL)</h3>
+          <button class="btn btn-g" id="btnLanScan" onclick="scanLanFromWeb()">🔍 扫描当前局域网</button>
+        </div>
+        <div id="wolStatus" style="font-size:12px;color:var(--grn);margin-bottom:10px;"></div>
+        <div class="sec-title">已保存的唤醒设备</div>
+        <div class="grid2" id="wolSavedGrid"></div>
+        <div class="sec-title" style="margin-top:16px;">局域网扫描发现结果</div>
+        <div class="grid2" id="wolDiscGrid"></div>
+      </section>
+
+      <!-- VIEW 4: 123木头人 -->
+      <section id="v-watch" class="view pad-view">
+        <div class="row" style="margin-bottom:14px;"><h3>🗿 123木头人 (跨 App 区域变化监控)</h3><span style="font-size:12px;color:var(--mut)">请在手机端使用悬浮框选区域，此处可实时查看监控状态</span></div>
+        <div class="grid2" id="watchGrid"></div>
+      </section>
+
+      <!-- VIEW 5: KEYWORDS -->
+      <section id="v-keywords" class="view pad-view">
+        <div class="row" style="margin-bottom:14px;"><h3>全局关键词标签库</h3></div>
+        <div class="card" style="max-width:460px;">
+          <label>标签别名</label><input id="kwName" placeholder="如：告警规则码" />
+          <label>实际匹配值</label><input id="kwVal" placeholder="如：demo-a1b2c3d4" />
+          <button class="btn btn-g" onclick="addKeyword()">+ 添加词库标签</button>
+        </div>
+        <div class="grid2" id="kwGrid" style="margin-top:12px;"></div>
+      </section>
+
+      <!-- VIEW 6: JS SCRIPT STUDIO -->
+      <section id="v-scripts" class="view pad-view">
+        <div class="row" style="margin-bottom:10px;">
+          <h3>大屏 Rhino JS 脚本调试台（直接在手机端执行）</h3>
+          <button class="btn btn-g" onclick="runJsOnPhone()">▶ 在手机上立即运行</button>
+        </div>
+        <textarea id="jsEditor" rows="12">log("来自局域网工作台的测试");
+// wol("AA:BB:CC:DD:EE:FF", "255.255.255.255");
+"JS 执行完成";</textarea>
+        <label>手机端实时执行日志</label>
+        <pre id="jsOut">等待运行...</pre>
+      </section>
+
+      <!-- VIEW 7: COLOR-CODED LOGS -->
+      <section id="v-logs" class="view pad-view">
+        <div class="row" style="margin-bottom:12px;">
+          <h3>实时分类日志</h3>
+          <div class="row">
+            <button class="btn" onclick="logCat='ALL';renderLogs()">全部</button>
+            <button class="btn" onclick="logCat='APP';renderLogs()">软件</button>
+            <button class="btn" onclick="logCat='SMS';renderLogs()">短信</button>
+            <button class="btn" onclick="logCat='CALL';renderLogs()">电话</button>
+            <button class="btn" onclick="logCat='SCRIPT';renderLogs()">脚本</button>
+            <button class="btn" onclick="logCat='WATCHDOG';renderLogs()">守护</button>
+          </div>
+        </div>
+        <div id="logList"></div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    let cfg = null, logs = [], activeFlowId = null, selNodeIdx = null, traces = {}, logCat = 'ALL';
+    const TYPES = [
+      ['FILTER_TAGS','关键词过滤'],['FILTER_LOGIC','复合条件(AND/OR)'],['FILTER_REGEX','正则过滤'],
+      ['FILTER_DEDUP','字段去重'],['TEXT_TRUNCATE','内容截断'],['TEXT_SPLIT_JOIN','换行与追加'],
+      ['TEXT_REGEX_REPLACE','正则替换'],['TEXT_REGEX_EXTRACT','正则提取'],['TEXT_FIELD_EXTRACT','字段抽取'],
+      ['STAT_COUNT','触发计数'],['FORMAT_TEMPLATE','模板组装'],['JS_PROCESS','JS加工'],['ACTION_WOL','局域网唤醒'],['OUTPUT_CHANNEL','渠道输出']
+    ];
+
+    function switchView(v) {
+      document.querySelectorAll('.view').forEach(el => el.classList.remove('on'));
+      document.getElementById('v-' + v).classList.add('on');
+      document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('on', b.dataset.v === v));
+    }
+
+    async function loadAll() {
+      const r = await fetch('/api/status').then(x => x.json());
+      cfg = r.config; logs = r.logs || [];
+      if (r.telemetry) {
+        document.getElementById('telPill').textContent = `电量 ${r.telemetry.batteryPercent}% · ${r.telemetry.networkType} ${r.telemetry.signalQuality}`;
+      }
+      const badPerms = (r.permissions || []).filter(p => p.required && !p.granted).length;
+      document.getElementById('permSummary').innerHTML = badPerms === 0 ? '<span style="color:var(--grn)">● 全部核心权限正常</span>' : `<span style="color:var(--red)">● ${badPerms} 项权限异常</span>`;
+      if (!activeFlowId && cfg.flows.length) activeFlowId = cfg.flows[0].id;
+      renderFlows(); renderChannels(); renderWol(); renderWatch(); renderKeywords(); renderLogs();
+    }
+
+    const curFlow = () => cfg?.flows?.find(f => f.id === activeFlowId);
+    async function saveFlow(f) { await fetch('/api/flows/save', { method:'POST', body:JSON.stringify(f) }); await loadAll(); }
+
+    function createFlow() {
+      const maxOrd = Math.max(0, ...(cfg.flows || []).map(f => f.ruleOrder || 10));
+      const f = { id: Math.random().toString(36).slice(2,10), ruleOrder: maxOrd + 10, continueOnMatch: false, whisperSignatureApplied:false, name:'新建流程', enabled:true, locked:false, sourceType:'APP_NOTIFICATION', targetPackages:[], fullTextNodeId:'com.tencent.wework:id/iud', preFilterKeyword:'', nodes:[], todayCount:0, lastTriggeredAt:0 };
+      activeFlowId = f.id; saveFlow(f);
+    }
+    function toggleContinueMatch() { const f = curFlow(); if (!f) return; f.continueOnMatch = !f.continueOnMatch; saveFlow(f); }
+    function addNode(type, label) { const f = curFlow(); if (!f) return; f.nodes.push({ id: Math.random().toString(36).slice(2,10), type, label, bypassed:false, params:{} }); selNodeIdx = f.nodes.length - 1; saveFlow(f); }
+    function moveNode(i, d) { const f = curFlow(); if (!f) return; const t = i + d; if (t < 0 || t >= f.nodes.length) return; const [x] = f.nodes.splice(i, 1); f.nodes.splice(t, 0, x); selNodeIdx = t; saveFlow(f); }
+    function toggleBypass(i) { const f = curFlow(); f.nodes[i].bypassed = !f.nodes[i].bypassed; saveFlow(f); }
+    function delNode(i) { const f = curFlow(); f.nodes.splice(i, 1); selNodeIdx = null; saveFlow(f); }
+
+    function renderFlows() {
+      document.getElementById('palette').innerHTML = TYPES.map(([t,l]) => `<button class="btn" onclick="addNode('${t}','${l}')">+ ${l}</button>`).join('');
+      const sorted = [...(cfg?.flows || [])].sort((a,b) => (a.ruleOrder||10) - (b.ruleOrder||10));
+      document.getElementById('flowList').innerHTML = sorted.map(f => `
+        <div class="card ${f.id===activeFlowId?'sel':''}" onclick="activeFlowId='${f.id}';selNodeIdx=null;traces={};renderFlows()">
+          <div class="row"><strong>#${f.ruleOrder||10} ${f.name}</strong><span class="tag" style="background:rgba(29,185,84,0.14);color:var(--grn)">${f.enabled?'开':'停'}</span></div>
+          <div style="font-size:11px;color:var(--mut);margin-top:4px">${f.sourceType} · ${f.continueOnMatch?'继续向后→':'命中即停'}</div>
+        </div>`).join('');
+
+      const f = curFlow();
+      document.getElementById('curFlowTitle').textContent = f ? `#${f.ruleOrder||10} ${f.name}` : '未选择流程';
+      document.getElementById('curFlowSub').textContent = f ? `${f.sourceType} · ${f.nodes.length} 个节点 · ${f.continueOnMatch?'命中后继续向后匹配':'交换机 ACL 命中即停'}` : '';
+      if (!f) { document.getElementById('nodeChain').innerHTML = ''; return; }
+
+      document.getElementById('nodeChain').innerHTML = f.nodes.map((n, i) => {
+        const tr = traces[n.id];
+        const cls = [i===selNodeIdx?'sel':'', n.bypassed?'bypassed':'', tr?(tr.status==='PASS'?'pass':'drop'):''].join(' ');
+        const pStr = Object.entries(n.params||{}).filter(([,v])=>v).map(([k,v])=>`${k}=${v}`).join(' | ');
+        return (i>0?'<div class="arrow">↓</div>':'') + `
+          <div class="card ${cls}" onclick="selNodeIdx=${i};renderInspector()">
+            <div class="row">
+              <strong>${String(i+1).padStart(2,'0')} · ${n.label}</strong>
+              <div class="row" style="gap:4px" onclick="event.stopPropagation()">
+                <button class="btn" onclick="moveNode(${i},-1)">↑</button>
+                <button class="btn" onclick="moveNode(${i},1)">↓</button>
+                <button class="btn" onclick="toggleBypass(${i})">${n.bypassed?'启用':'旁路'}</button>
+                <button class="btn btn-r" onclick="delNode(${i})">删</button>
+              </div>
+            </div>
+            <div style="font-size:11px;color:var(--mut);font-family:monospace;margin-top:6px">${pStr || n.type}</div>
+            ${tr ? `<div style="font-size:11px;margin-top:6px;color:${tr.status==='PASS'?'var(--grn)':'var(--red)'}">${tr.status}: ${tr.note}</div>` : ''}
+          </div>`;
+      }).join('');
+      renderInspector();
+    }
+
+    function renderInspector() {
+      const f = curFlow(), box = document.getElementById('nodeInspector');
+      if (!f || selNodeIdx === null || !f.nodes[selNodeIdx]) {
+        box.innerHTML = '<div class="sec-title">节点可视化属性面板</div><div style="color:var(--mut);font-size:12px;">点击画布任意节点编辑参数并查看该节点输入/输出。</div>';
+        return;
+      }
+      const n = f.nodes[selNodeIdx], p = n.params || {}, tr = traces[n.id];
+      let fields = `<label>节点名称</label><input id="ed_label" value="${n.label||''}" />`;
+      if (n.type === 'FILTER_LOGIC') {
+        fields += `<label>主条件 A</label><input id="p_mustA" value="${p.mustA||''}"/><label>B/C 关系 (OR/AND)</label><input id="p_mode" value="${p.mode||'OR'}"/><label>条件 B</label><input id="p_condB" value="${p.condB||''}"/><label>条件 C</label><input id="p_condC" value="${p.condC||''}"/>`;
+      } else if (n.type === 'FORMAT_TEMPLATE') {
+        fields += `<label>标题模板 (如 {{app}} · {{sender}})</label><input id="p_title" value="${p.title||''}"/><label>正文模板</label><textarea id="p_body" rows="3">${p.body||''}</textarea>`;
+      } else if (n.type === 'OUTPUT_CHANNEL') {
+        fields += `<label>渠道 ID/名</label><input id="p_channelIds" value="${p.channelIds||''}"/><label>附带电量 (true/false)</label><input id="p_includeBattery" value="${p.includeBattery||'true'}"/><label>附带信号 (true/false)</label><input id="p_includeSignal" value="${p.includeSignal||'true'}"/>`;
+      } else {
+        fields += `<label>参数 JSON</label><textarea id="p_raw" rows="4">${JSON.stringify(p, null, 2)}</textarea>`;
+      }
+      box.innerHTML = `<div class="sec-title">编辑 · ${n.type}</div>${fields}<button class="btn btn-g" onclick="applyNodeEdit()">保存节点修改</button>${tr ? `<div style="margin-top:10px"><label>节点输出 (${tr.status})</label><pre>${tr.outputPreview||tr.note}</pre></div>`:''}`;
+    }
+
+    function applyNodeEdit() {
+      const f = curFlow(), n = f.nodes[selNodeIdx];
+      n.label = document.getElementById('ed_label').value || n.label;
+      const rawEl = document.getElementById('p_raw');
+      if (rawEl) n.params = JSON.parse(rawEl.value || '{}');
+      else document.querySelectorAll('#nodeInspector [id^="p_"]').forEach(el => { n.params[el.id.slice(2)] = el.value; });
+      saveFlow(f);
+    }
+
+    async function runFlowTest() {
+      const f = curFlow(); if (!f) return;
+      const r = await fetch('/api/flows/test', { method:'POST', body:JSON.stringify({ flowId:f.id, sample:document.getElementById('sampleMsg').value }) }).then(x=>x.json());
+      if (!r.ok) return;
+      traces = {}; (r.result.traces||[]).forEach(t => traces[t.nodeId] = t);
+      document.getElementById('testPreview').textContent = (r.result.passed?'✓ 通过\n':'× 拦截\n') + r.result.finalTitle + '\n---\n' + r.result.finalBody;
+      renderFlows();
+    }
+
+    async function exportDsl() { const r = await fetch('/api/dsl/export?flowId=' + encodeURIComponent(activeFlowId)).then(x=>x.json()); document.getElementById('dslBox').value = r.dsl || ''; document.getElementById('dslStatus').textContent = '已导出'; }
+    async function importDsl() { const r = await fetch('/api/dsl/import', { method:'POST', body:JSON.stringify({ dsl:document.getElementById('dslBox').value, flowId:activeFlowId }) }).then(x=>x.json()); document.getElementById('dslStatus').textContent = r.ok ? '✓ 已生成节点' : ('× ' + r.error); if (r.ok) loadAll(); }
+
+    function renderChannels() {
+      document.getElementById('channelGrid').innerHTML = (cfg?.channels||[]).map((ch, idx) => `
+        <div class="card">
+          <div class="row"><strong>${ch.name}</strong><span class="tag" style="background:rgba(56,189,248,0.16);color:var(--blu)">${ch.type}</span></div>
+          <div style="font-size:11px;color:var(--mut);margin:6px 0;font-family:monospace">${ch.settings.url||ch.settings.webhook||ch.settings.username||'未配置'}</div>
+          <button class="btn btn-g" onclick="testChannel(${idx})">▶ 测试连通性</button>
+        </div>`).join('');
+    }
+    async function testChannel(idx) { const r = await fetch('/api/channels/test', { method:'POST', body:JSON.stringify(cfg.channels[idx]) }).then(x=>x.json()); alert(r.ok ? '✓ 测试发送成功' : ('× 失败: ' + r.msg)); }
+    function newChannel() { const url = prompt('输入 Bark URL:'); if (!url) return; fetch('/api/channels/save', { method:'POST', body:JSON.stringify({ id:Math.random().toString(36).slice(2,10), name:'Bark 通道', type:'BARK', enabled:true, settings:{ url, group:'彼信' } }) }).then(loadAll); }
+
+    function renderWol() {
+      document.getElementById('wolSavedGrid').innerHTML = (cfg?.wolDevices||[]).map(d => `
+        <div class="card">
+          <div class="row"><strong>${d.name}</strong><button class="btn btn-g" onclick="wakeWeb('${d.mac}','${d.broadcastIp}','${d.hostIp}')">⚡ 唤醒</button></div>
+          <div style="font-size:11px;color:var(--mut);font-family:monospace;margin-top:6px">${d.mac} · ${d.hostIp||d.broadcastIp}</div>
+        </div>`).join('') || '<div style="color:var(--mut)">暂无已保存的唤醒设备</div>';
+    }
+    async function scanLanFromWeb() {
+      document.getElementById('wolStatus').textContent = '正在扫描手机所在局域网...';
+      const r = await fetch('/api/wol/scan').then(x=>x.json());
+      document.getElementById('wolStatus').textContent = `扫描完成，共发现 ${(r.devices||[]).length} 台在线设备`;
+      document.getElementById('wolDiscGrid').innerHTML = (r.devices||[]).map(d => `
+        <div class="card">
+          <div class="row"><strong>${d.hostname}</strong><span class="tag" style="background:rgba(29,185,84,0.14);color:var(--grn)">${d.deviceType}</span></div>
+          <div style="font-size:11px;color:var(--mut);font-family:monospace;margin:6px 0">${d.ip} ${d.mac?'· '+d.mac:''}</div>
+          <button class="btn" onclick="saveWolWeb('${d.hostname}','${d.mac}','${d.ip}','${d.broadcastIp}')">+ 保存到唤醒列表</button>
+        </div>`).join('');
+    }
+    async function saveWolWeb(name, mac, ip, bcast) {
+      const m = mac || prompt(`请输入 ${name} (${ip}) 的 MAC 地址:`); if (!m) return;
+      await fetch('/api/wol/save', { method:'POST', body:JSON.stringify({ id:Math.random().toString(36).slice(2,10), name, mac:m, hostIp:ip, broadcastIp:bcast, port:9 }) });
+      loadAll();
+    }
+    async function wakeWeb(mac, bcast, ip) {
+      const r = await fetch('/api/wol/wake', { method:'POST', body:JSON.stringify({ mac, broadcastIp:bcast, hostIp:ip }) }).then(x=>x.json());
+      document.getElementById('wolStatus').textContent = (r.ok ? '✓ ' : '× ') + r.msg + (r.online ? ' | Ping 在线' : '');
+    }
+
+    function renderWatch() {
+      document.getElementById('watchGrid').innerHTML = (cfg?.screenWatches||[]).map(w => `
+        <div class="card">
+          <div class="row"><strong>${w.name}</strong><span class="tag" style="background:rgba(168,85,247,0.16);color:var(--pur)">${w.enabled?'监控中':'已暂停'}</span></div>
+          <div style="font-size:11px;color:var(--mut);font-family:monospace;margin-top:6px">${w.fullScreen?'全屏':'框选区域'} · 最近值: ${w.lastValue||'-'} ${w.lastColorHex||''}</div>
+        </div>`).join('') || '<div style="color:var(--mut)">暂无 123木头人 规则</div>';
+    }
+
+    function renderKeywords() { document.getElementById('kwGrid').innerHTML = (cfg?.keywords||[]).map(k => `<div class="card"><strong>${k.name}</strong><div style="font-size:11px;color:var(--mut);font-family:monospace;margin-top:4px">${k.value}</div></div>`).join(''); }
+    async function addKeyword() { const name=document.getElementById('kwName').value.trim(), value=document.getElementById('kwVal').value.trim(); if(!name||!value)return; await fetch('/api/keywords/save',{method:'POST',body:JSON.stringify({id:Math.random().toString(36).slice(2,10),name,value,group:'自定义'})}); document.getElementById('kwName').value=''; document.getElementById('kwVal').value=''; loadAll(); }
+    async function runJsOnPhone() { document.getElementById('jsOut').textContent='正在手机端执行...'; const r=await fetch('/api/scripts/run',{method:'POST',body:JSON.stringify({script:document.getElementById('jsEditor').value})}).then(x=>x.json()); document.getElementById('jsOut').textContent=(r.ok?'✓ 成功\n':'× 失败: '+r.error+'\n')+(r.logs||[]).join('\n')+(r.output?'\n返回值: '+r.output:''); }
+    function renderLogs() {
+      const colors={APP:'#1DB954',FLOW:'#1DB954',SMS:'#38BDF8',CALL:'#F59E0B',SCRIPT:'#A855F7',WATCHDOG:'#EF4444'};
+      const list=logs.filter(l=>logCat==='ALL'||(logCat==='APP'?(l.category==='APP'||l.category==='FLOW'):l.category===logCat));
+      document.getElementById('logList').innerHTML=list.map(l=>{const col=colors[l.category]||'#a1a1aa'; return `<div class="card" style="border-left:4px solid ${l.success?col:'#EF4444'}"><div class="row"><strong>${l.success?'✓':'×'} ${l.title}</strong><span class="tag" style="background:${col}22;color:${col}">${l.category}</span></div><div style="font-size:11px;color:var(--mut);margin-top:4px;white-space:pre-wrap">${l.detail||''}</div></div>`;}).join('')||'<div style="color:var(--mut)">暂无日志</div>';
+    }
+
+    loadAll();
+  </script>
+</body>
+</html>

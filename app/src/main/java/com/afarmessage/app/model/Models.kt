@@ -1,0 +1,256 @@
+package com.afarmessage.app.model
+
+import java.util.UUID
+
+enum class ThemeMode { DARK, LIGHT, SYSTEM }
+
+enum class CardLayoutMode(val label: String) {
+    WIDE("宽卡片"),
+    MEDIUM("中卡片"),
+    COMPACT("窄列表"),
+    GRID("双列")
+}
+
+enum class SourceType(val label: String) {
+    APP_NOTIFICATION("App 通知"),
+    APP_FULLTEXT("长消息全文抓取"),
+    SMS("短信"),
+    CALL("来电"),
+    SCHEDULE("定时触发")
+}
+
+enum class CallEventType(val label: String) {
+    INCOMING_RING("来电响铃"),
+    MISSED("未接来电"),
+    ANSWERED("已接来电"),
+    OUTGOING("去电/呼出"),
+    ENDED("通话结束")
+}
+
+enum class NodeType(val label: String, val category: String, val dslName: String) {
+    FILTER_TAGS("关键词过滤", "过滤", "filter.tags"),
+    FILTER_LOGIC("复合条件 (AND/OR)", "过滤", "filter.logic"),
+    FILTER_REGEX("正则过滤", "过滤", "filter.regex"),
+    FILTER_DEDUP("字段去重", "过滤", "filter.dedup"),
+    TEXT_TRUNCATE("内容截断", "加工", "text.truncate"),
+    TEXT_SPLIT_JOIN("换行与追加", "加工", "text.split_join"),
+    TEXT_INSERT("插入内容", "加工", "text.insert"),
+    TEXT_REGEX_REPLACE("正则替换", "加工", "text.regex_replace"),
+    TEXT_REGEX_EXTRACT("正则提取", "加工", "text.regex_extract"),
+    TEXT_FIELD_EXTRACT("字段抽取", "加工", "text.extract"),
+    STAT_COUNT("触发计数", "统计", "stat.count"),
+    FORMAT_TEMPLATE("模板组装", "排版", "format.template"),
+    JS_PROCESS("JS 脚本加工", "脚本", "js.run"),
+    ACTION_WOL("局域网唤醒 (WoL)", "动作", "action.wol"),
+    ACTION_DISCARD("丢弃 / 静默记日志", "动作", "action.discard"),
+    OUTPUT_CHANNEL("渠道输出", "输出", "out.send")
+}
+
+enum class ChannelType(val label: String) {
+    BARK("Bark 推送"),
+    SMTP("SMTP 邮箱"),
+    DINGTALK("钉钉 Webhook"),
+    FEISHU("飞书 Webhook"),
+    WECOM_BOT("企微机器人"),
+    TELEGRAM("Telegram Bot"),
+    PUSHPLUS("PushPlus"),
+    SERVERCHAN("Server酱"),
+    WEBHOOK("自定义 HTTP")
+}
+
+data class KeywordTag(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val name: String,
+    val value: String,
+    val group: String = "默认"
+)
+
+data class FlowNode(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val type: NodeType,
+    val label: String = type.label,
+    val bypassed: Boolean = false,
+    val params: Map<String, String> = emptyMap()
+)
+
+data class FlowPipeline(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val ruleOrder: Int = 10,
+    val continueOnMatch: Boolean = false,
+    val whisperSignatureApplied: Boolean = false, // First-save-only "来自彼信的悄悄话"
+    val name: String,
+    val enabled: Boolean = true,
+    val locked: Boolean = false,
+    val sourceType: SourceType = SourceType.APP_NOTIFICATION,
+    val extraSourceTypes: List<SourceType>? = emptyList(), // Multi-source OR (nullable for Gson legacy JSON)
+    val conditionLogic: String? = "ALL", // "ALL" (与) or "ANY" (或)
+    val simFilter: String? = "", // "" (全部), "SIM1" (卡1), "SIM2" (卡2)
+    val callEventTypes: List<CallEventType>? = emptyList(), // empty = 全部电话事件
+    val targetPackages: List<String> = emptyList(),
+    val fullTextNodeId: String = "com.tencent.wework:id/iud",
+    val preFilterKeyword: String = "",
+    val nodes: List<FlowNode> = emptyList(),
+    val todayCount: Int = 0,
+    val lastTriggeredAt: Long = 0L
+) {
+    fun allSourceTypes(): Set<SourceType> =
+        ((extraSourceTypes ?: emptyList()) + (sourceType ?: SourceType.APP_NOTIFICATION)).toSet()
+    fun safeConditionLogic(): String = conditionLogic?.ifBlank { "ALL" } ?: "ALL"
+    fun safeSimFilter(): String = simFilter.orEmpty()
+    fun safeCallEventTypes(): List<CallEventType> = callEventTypes ?: emptyList()
+}
+
+data class ChannelConfig(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val name: String,
+    val type: ChannelType,
+    val enabled: Boolean = true,
+    val locked: Boolean = false,
+    val settings: Map<String, String> = emptyMap()
+)
+
+data class JsTask(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val name: String,
+    val enabled: Boolean = true,
+    val locked: Boolean = false,
+    val hour: Int = 8,
+    val minute: Int = 0,
+    val jitterMinutes: Int = 5,
+    val script: String = "",
+    val notifyChannelId: String = "",
+    val lastRunAt: Long = 0L,
+    val lastStatus: String = "待执行"
+)
+
+data class LogEntry(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val timestamp: Long = System.currentTimeMillis(),
+    val category: String, // FLOW, SCRIPT, WATCHDOG, SYSTEM
+    val title: String,
+    val detail: String,
+    val success: Boolean = true,
+    val rawMessage: String = ""
+)
+
+data class WatchdogConfig(
+    val lowBatteryEnabled: Boolean = true,
+    val lowBatteryThreshold: Int = 20,
+    val serviceDisconnectAlert: Boolean = true,
+    val permissionRevokeAlert: Boolean = true,
+    val alertChannelId: String = "",
+    val heartbeatEnabled: Boolean = false,
+    val heartbeatUrl: String = "",
+    val heartbeatIntervalMinutes: Int = 20,
+    val githubRepo: String = "Pearx1n/AfarMessage",
+    val githubMirrorPrefix: String = ""
+)
+
+data class CardExportEnvelope(
+    val format: String = "afarmessage-card-v1",
+    val flow: FlowPipeline? = null,
+    val jsTask: JsTask? = null
+)
+
+data class WolDevice(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val name: String,
+    val mac: String,
+    val broadcastIp: String = "255.255.255.255",
+    val hostIp: String = "",
+    val port: Int = 9
+)
+
+data class ScreenWatchRule(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val name: String,
+    val enabled: Boolean = false,
+    val targetPackage: String = "",
+    val fullScreen: Boolean = true,
+    val leftRatio: Float = 0f,
+    val topRatio: Float = 0f,
+    val rightRatio: Float = 1f,
+    val bottomRatio: Float = 1f,
+    val watchText: Boolean = true,
+    val watchColor: Boolean = false,
+    val watchPosition: Boolean = false,
+    val watchPixelDiff: Boolean = true,
+    val pixelDiffThreshold: Float = 5.0f,
+    val matchRegex: String = "",
+    val intervalSeconds: Int = 5,
+    val channelId: String = "",
+    val lastValue: String = "",
+    val lastColorHex: String = "",
+    val lastPosition: String = "",
+    val lastDiffPercent: Float = 0f
+)
+
+data class ReportConfig(
+    val dailyEnabled: Boolean = false,
+    val weeklyEnabled: Boolean = false,
+    val monthlyEnabled: Boolean = false,
+    val deliveryMode: String = "BOTH", // LOCAL, REMOTE, BOTH
+    val channelId: String = "",
+    val showUptime: Boolean = true,
+    val showRam: Boolean = true,
+    val showCpu: Boolean = true,
+    val showPressure: Boolean = true
+)
+
+data class AppConfig(
+    val version: Int = 4,
+    val hasCompletedOnboarding: Boolean = false,
+    val autoStartConfirmed: Boolean = false,
+    val performanceMode: Boolean = false,
+    val hideFromRecents: Boolean = false,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val cardLayoutMode: CardLayoutMode = CardLayoutMode.WIDE,
+    val lanWebEnabled: Boolean = false,
+    val lanWebPort: Int = 8899,
+    val keywords: List<KeywordTag> = emptyList(),
+    val channels: List<ChannelConfig> = emptyList(),
+    val flows: List<FlowPipeline> = emptyList(),
+    val jsTasks: List<JsTask> = emptyList(),
+    val wolDevices: List<WolDevice> = emptyList(),
+    val screenWatches: List<ScreenWatchRule> = emptyList(),
+    val channelSendCounts: Map<String, Int> = emptyMap(),
+    val reportConfig: ReportConfig = ReportConfig(),
+    val trashFlows: List<FlowPipeline> = emptyList(),
+    val trashChannels: List<ChannelConfig> = emptyList(),
+    val trashScripts: List<JsTask> = emptyList(),
+    val trashLogs: List<LogEntry> = emptyList(),
+    val watchdog: WatchdogConfig = WatchdogConfig()
+)
+
+data class NodeStepTrace(
+    val nodeId: String,
+    val nodeLabel: String,
+    val nodeType: NodeType,
+    val status: String, // PASS, DROP, BYPASS, ERROR
+    val inputPreview: String,
+    val outputPreview: String,
+    val note: String = ""
+)
+
+data class PipelineRunResult(
+    val flowId: String,
+    val passed: Boolean,
+    val finalTitle: String,
+    val finalBody: String,
+    val traces: List<NodeStepTrace>,
+    val sentChannels: List<String> = emptyList()
+)
+
+data class IncomingMessage(
+    val id: String = UUID.randomUUID().toString().take(10),
+    val sourceType: SourceType,
+    val packageName: String = "",
+    val appName: String = "",
+    val sender: String = "",
+    val title: String = "",
+    val body: String = "",
+    val simSlot: String = "",
+    val simSlotIndex: Int = -1, // 0 = 卡1, 1 = 卡2, -1 = 未知
+    val callEventType: CallEventType? = null,
+    val timestamp: Long = System.currentTimeMillis()
+)

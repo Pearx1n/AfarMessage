@@ -1,0 +1,142 @@
+package com.afarmessage.app.engine
+
+import android.content.Context
+import android.content.Intent
+import android.os.PowerManager
+import com.afarmessage.app.AfarMessageApp
+import com.afarmessage.app.data.ConfigRepository
+import com.afarmessage.app.model.LogEntry
+import com.afarmessage.app.service.AfarAccessibilityService
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.mozilla.javascript.Context as RhinoContext
+import org.mozilla.javascript.ScriptableObject
+
+object RhinoJsEngine {
+
+    data class JsRunResult(
+        val success: Boolean,
+        val output: String,
+        val logs: List<String>,
+        val error: String = ""
+    )
+
+    fun runScript(script: String, inputText: String = "", taskName: String = "JS脚本"): JsRunResult {
+        val logs = mutableListOf<String>()
+        val rhino = RhinoContext.enter()
+        return try {
+            rhino.optimizationLevel = -1 // Required on Android (Dalvik/ART)
+            val scope = rhino.initStandardObjects()
+
+            val bridge = JsBridge(logs)
+            ScriptableObject.putProperty(scope, "inputText", inputText)
+            ScriptableObject.putProperty(scope, "_b", RhinoContext.javaToJS(bridge, scope))
+
+            val prelude = """
+                function log(msg) { _b.log(String(msg)); }
+                function sleep(ms) { _b.sleep(Number(ms)); }
+                function wakeUp() { return _b.wakeUp(); }
+                function launchApp(pkg) { return _b.launchApp(String(pkg)); }
+                function back() { return _b.back(); }
+                function home() { return _b.home(); }
+                function clickText(t) { return _b.clickText(String(t)); }
+                function clickTextContains(t) { return _b.clickTextContains(String(t)); }
+                function clickId(id) { return _b.clickId(String(id)); }
+                function clickXY(x, y) { return _b.clickXY(Number(x), Number(y)); }
+                function clickRatio(rx, ry) { return _b.clickRatio(Number(rx), Number(ry)); }
+                function swipeRatio(x1, y1, x2, y2, ms) { return _b.swipeRatio(Number(x1), Number(y1), Number(x2), Number(y2), Number(ms || 300)); }
+                function findText(t) { return _b.findText(String(t)); }
+                function httpGet(url, headersJson) { return _b.httpGet(String(url), headersJson ? String(headersJson) : "{}"); }
+                function httpPostJson(url, bodyStr, headersJson) { return _b.httpPostJson(String(url), String(bodyStr), headersJson ? String(headersJson) : "{}"); }
+                function wol(mac, broadcastIp) { return _b.wol(String(mac), broadcastIp ? String(broadcastIp) : "255.255.255.255"); }
+                function notify(channelName, title, body) { return _b.notify(String(channelName), String(title), String(body)); }
+            """.trimIndent()
+
+            rhino.evaluateString(scope, prelude, "prelude.js", 1, null)
+            val result = rhino.evaluateString(scope, script, "$taskName.js", 1, null)
+            val outStr = if (result == null || result == RhinoContext.getUndefinedValue()) "" else RhinoContext.toString(result)
+            JsRunResult(true, outStr, logs)
+        } catch (e: Throwable) {
+            val err = e.message ?: e.toString()
+            logs.add("ERROR: $err")
+            JsRunResult(false, "", logs, err)
+        } finally {
+            RhinoContext.exit()
+        }
+    }
+
+    class JsBridge(private val logs: MutableList<String>) {
+        fun log(msg: String) {
+            logs.add(msg)
+        }
+
+        fun sleep(ms: Long) {
+            runCatching { Thread.sleep(ms.coerceIn(0, 60_000)) }
+        }
+
+        fun wakeUp(): Boolean = runCatching {
+            val pm = AfarMessageApp.instance.getSystemService(Context.POWER_SERVICE) as PowerManager
+            @Suppress("DEPRECATION")
+            val wl = pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP, "AfarMessage:JsWake")
+            wl.acquire(5000)
+            wl.release()
+            true
+        }.getOrDefault(false)
+
+        fun launchApp(pkg: String): Boolean = runCatching {
+            val ctx = AfarMessageApp.instance
+            val intent = ctx.packageManager.getLaunchIntentForPackage(pkg) ?: return false
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            ctx.startActivity(intent)
+            true
+        }.getOrDefault(false)
+
+        fun back(): Boolean = AfarAccessibilityService.instance?.performBack() ?: false
+        fun home(): Boolean = AfarAccessibilityService.instance?.performHome() ?: false
+        fun clickText(text: String): Boolean = AfarAccessibilityService.instance?.clickByText(text, exact = true) ?: false
+        fun clickTextContains(text: String): Boolean = AfarAccessibilityService.instance?.clickByText(text, exact = false) ?: false
+        fun clickId(resId: String): Boolean = AfarAccessibilityService.instance?.clickById(resId) ?: false
+        fun clickXY(x: Float, y: Float): Boolean = AfarAccessibilityService.instance?.tapXY(x, y) ?: false
+        fun clickRatio(rx: Float, ry: Float): Boolean = AfarAccessibilityService.instance?.tapRatio(rx, ry) ?: false
+        fun swipeRatio(x1: Float, y1: Float, x2: Float, y2: Float, ms: Long): Boolean =
+            AfarAccessibilityService.instance?.swipeRatio(x1, y1, x2, y2, ms) ?: false
+        fun findText(text: String): Boolean = AfarAccessibilityService.instance?.hasText(text) ?: false
+
+        fun httpGet(url: String, headersJson: String): String = runCatching {
+            val req = Request.Builder().url(url).get().build()
+            ChannelSender.httpClient.newCall(req).execute().use { it.body?.string().orEmpty() }
+        }.getOrElse { "ERR: ${it.message}" }
+
+        fun httpPostJson(url: String, body: String, headersJson: String): String = runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            ChannelSender.httpClient.newCall(req).execute().use { it.body?.string().orEmpty() }
+        }.getOrElse { "ERR: ${it.message}" }
+
+        fun wol(mac: String, broadcastIp: String): Boolean {
+            val res = runBlocking { com.afarmessage.app.service.WolService.wake(mac, broadcastIp) }
+            logs.add(if (res.isSuccess) res.getOrDefault("WoL OK") else "WoL ERR: ${res.exceptionOrNull()?.message}")
+            return res.isSuccess
+        }
+
+        fun notify(channelNameOrId: String, title: String, body: String): Boolean {
+            val ch = ConfigRepository.config.value.channels.firstOrNull {
+                it.id == channelNameOrId || it.name.equals(channelNameOrId, ignoreCase = true)
+            } ?: return false
+            val res = runBlocking { ChannelSender.send(ch, title, body) }
+            ConfigRepository.addLog(
+                LogEntry(
+                    category = "SCRIPT",
+                    title = "脚本通知 → ${ch.name}",
+                    detail = if (res.isSuccess) title else (res.exceptionOrNull()?.message ?: "失败"),
+                    success = res.isSuccess
+                )
+            )
+            return res.isSuccess
+        }
+    }
+}

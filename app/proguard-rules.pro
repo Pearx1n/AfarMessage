@@ -1,0 +1,1 @@
+﻿# AfarMessage ProGuard rules

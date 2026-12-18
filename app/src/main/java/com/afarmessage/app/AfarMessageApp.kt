@@ -1,0 +1,19 @@
+package com.afarmessage.app
+
+import android.app.Application
+import com.afarmessage.app.data.ConfigRepository
+import com.afarmessage.app.service.TaskScheduler
+
+class AfarMessageApp : Application() {
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        ConfigRepository.init(this)
+        TaskScheduler.rescheduleAll(this)
+    }
+
+    companion object {
+        lateinit var instance: AfarMessageApp
+            private set
+    }
+}
