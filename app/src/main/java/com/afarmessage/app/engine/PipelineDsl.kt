@@ -27,6 +27,7 @@ object PipelineDsl {
             SourceType.APP_FULLTEXT -> "src.app_fulltext"
             SourceType.SMS -> "src.sms"
             SourceType.CALL -> "src.call"
+            SourceType.SCREEN_WATCH -> "src.screen_watch"
             SourceType.SCHEDULE -> "src.schedule"
         }
         val srcParams = mutableListOf<String>()
@@ -72,6 +73,7 @@ object PipelineDsl {
                         "src.app_fulltext", "src.wework" -> SourceType.APP_FULLTEXT
                         "src.sms" -> SourceType.SMS
                         "src.call" -> SourceType.CALL
+                        "src.screen_watch" -> SourceType.SCREEN_WATCH
                         "src.schedule" -> SourceType.SCHEDULE
                         else -> SourceType.APP_NOTIFICATION
                     }

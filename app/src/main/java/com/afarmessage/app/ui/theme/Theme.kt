@@ -10,7 +10,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import com.afarmessage.app.model.ThemeMode
 
-data class EnteColors(
+data class AfarColors(
     val bg: Color,
     val card: Color,
     val cardDisabled: Color,
@@ -29,7 +29,7 @@ data class EnteColors(
     val isDark: Boolean
 )
 
-val DarkEnteColors = EnteColors(
+val DarkAfarColors = AfarColors(
     bg = Color(0xFF000000),
     card = Color(0xFF121212),
     cardDisabled = Color(0xFF09090B),
@@ -48,7 +48,7 @@ val DarkEnteColors = EnteColors(
     isDark = true
 )
 
-val LightEnteColors = EnteColors(
+val LightAfarColors = AfarColors(
     bg = Color(0xFFFFFFFF),
     card = Color(0xFFFAFAFA),
     cardDisabled = Color(0xFFF4F4F5),
@@ -67,7 +67,11 @@ val LightEnteColors = EnteColors(
     isDark = false
 )
 
-val LocalEnteColors = staticCompositionLocalOf { DarkEnteColors }
+val LocalAfarColors = staticCompositionLocalOf { DarkAfarColors }
+
+// Compatibility aliases for existing components
+typealias EnteColors = AfarColors
+val LocalEnteColors get() = LocalAfarColors
 
 @Composable
 fun AfarMessageTheme(
@@ -79,32 +83,32 @@ fun AfarMessageTheme(
         ThemeMode.LIGHT -> false
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
-    val ente = if (useDark) DarkEnteColors else LightEnteColors
+    val palette = if (useDark) DarkAfarColors else LightAfarColors
     val m3Scheme = if (useDark) {
         darkColorScheme(
-            primary = ente.green,
+            primary = palette.green,
             onPrimary = Color.Black,
-            secondary = ente.purple,
-            background = ente.bg,
-            surface = ente.card,
-            onBackground = ente.textPrimary,
-            onSurface = ente.textPrimary,
-            error = ente.danger
+            secondary = palette.purple,
+            background = palette.bg,
+            surface = palette.card,
+            onBackground = palette.textPrimary,
+            onSurface = palette.textPrimary,
+            error = palette.danger
         )
     } else {
         lightColorScheme(
-            primary = ente.green,
+            primary = palette.green,
             onPrimary = Color.White,
-            secondary = ente.purple,
-            background = ente.bg,
-            surface = ente.card,
-            onBackground = ente.textPrimary,
-            onSurface = ente.textPrimary,
-            error = ente.danger
+            secondary = palette.purple,
+            background = palette.bg,
+            surface = palette.card,
+            onBackground = palette.textPrimary,
+            onSurface = palette.textPrimary,
+            error = palette.danger
         )
     }
 
-    CompositionLocalProvider(LocalEnteColors provides ente) {
+    CompositionLocalProvider(LocalAfarColors provides palette) {
         MaterialTheme(colorScheme = m3Scheme, content = content)
     }
 }

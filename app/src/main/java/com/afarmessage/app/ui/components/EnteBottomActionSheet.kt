@@ -37,6 +37,7 @@ fun EnteCardBottomSheet(
     onExport: () -> Unit,
     onToggleLock: () -> Unit,
     onPinTop: () -> Unit,
+    onResetCount: () -> Unit = {},
     onPulseTest: () -> Unit,
     onMoveToTrash: () -> Unit
 ) {
@@ -116,6 +117,7 @@ fun EnteCardBottomSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     EnteBarAction(Icons.Default.PushPin, "置顶", c.textPrimary, onPinTop)
+                    EnteBarAction(Icons.Default.RestartAlt, "命中清零", c.amber, onResetCount)
                     EnteBarAction(Icons.Default.Bolt, "脉冲试跑", c.green, onPulseTest)
                     EnteBarAction(Icons.Default.DeleteOutline, "回收站", if (locked) c.textMuted else c.danger, onMoveToTrash)
                 }

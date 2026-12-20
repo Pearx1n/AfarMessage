@@ -34,20 +34,44 @@ class AfarNotificationListener : NotificationListenerService() {
         super.onListenerConnected()
         isConnected = true
         ConfigRepository.addLog(LogEntry(category = "SYSTEM", title = "通知监听服务已连接", detail = "正在实时监听系统通知", success = true))
+        if (hadAlertedDisconnect) {
+            hadAlertedDisconnect = false
+            val now = System.currentTimeMillis()
+            if (now - lastRecoverAlertAt >= 180_000L) {
+                lastRecoverAlertAt = now
+                ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = "彼信守护已恢复", detail = "通知监听服务已重新连接恢复正常", success = true))
+                val wd = ConfigRepository.config.value.watchdog
+                if (wd.serviceDisconnectAlert) {
+                    val ch = ConfigRepository.config.value.channels.firstOrNull { it.id == wd.alertChannelId }
+                        ?: ConfigRepository.config.value.channels.firstOrNull { it.enabled }
+                    if (ch != null) {
+                        scope.launch { ChannelSender.send(ch, "彼信守护已恢复", "通知监听服务已重新连接并恢复正常监控。") }
+                    }
+                }
+            }
+        }
     }
 
     override fun onListenerDisconnected() {
         isConnected = false
-        ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = "通知监听已断开", detail = "正在尝试自动重连 requestRebind", success = false))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             runCatching { requestRebind(ComponentName(this, AfarNotificationListener::class.java)) }
         }
-        val wd = ConfigRepository.config.value.watchdog
-        if (wd.serviceDisconnectAlert) {
-            val ch = ConfigRepository.config.value.channels.firstOrNull { it.id == wd.alertChannelId }
-                ?: ConfigRepository.config.value.channels.firstOrNull { it.enabled }
-            if (ch != null) {
-                scope.launch { ChannelSender.send(ch, "彼信守护告警：通知监听断开", "NotificationListenerService 已断开，已尝试自动重连") }
+        // Delay 12s before alerting to avoid false positives during app update or transient rebind!
+        scope.launch {
+            delay(12_000L)
+            if (isConnected) return@launch
+            val code = com.afarmessage.app.model.ErrorCodes.E1001_NOTIF_DISCONNECTED
+            AppLogger.warn("NotifListener", code, "NotificationListener remained disconnected after 12s")
+            ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = "通知监听已断开", detail = "尝试自动重连 12 秒后仍未恢复，请检查系统通知使用权开关", success = false, errorCode = code))
+            val wd = ConfigRepository.config.value.watchdog
+            if (wd.serviceDisconnectAlert && !hadAlertedDisconnect) {
+                hadAlertedDisconnect = true
+                val ch = ConfigRepository.config.value.channels.firstOrNull { it.id == wd.alertChannelId }
+                    ?: ConfigRepository.config.value.channels.firstOrNull { it.enabled }
+                if (ch != null) {
+                    ChannelSender.send(ch, "彼信守护告警 [$code]：通知监听断开", "通知监听服务断开超过 12 秒，请检查系统通知使用权或保活状态。")
+                }
             }
         }
         super.onListenerDisconnected()
@@ -59,6 +83,9 @@ class AfarNotificationListener : NotificationListenerService() {
         if (pkg == packageName) return // Ignore self
 
         val notification = sbn.notification ?: return
+        val isOngoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0
+        // Ignore noisy Android system/IME switcher ongoing notifications (e.g. "选择输入法")
+        if ((pkg == "android" || pkg == "com.android.systemui") && isOngoing) return
         val extras = notification.extras ?: Bundle.EMPTY
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
         val convTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()?.trim().orEmpty()
@@ -105,30 +132,75 @@ class AfarNotificationListener : NotificationListenerService() {
             if (fullTextFlows.isEmpty()) return@launch
 
             fullTextMutex.withLock {
-                wakeScreen()
-                val opened = runCatching {
-                    notification.contentIntent?.send()
-                    true
-                }.getOrDefault(false)
-                if (!opened) {
-                    runCatching {
-                        packageManager.getLaunchIntentForPackage(pkg)?.apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }?.let { startActivity(it) }
-                    }
+                val a11y = AfarAccessibilityService.instance
+                if (a11y == null) {
+                    val code = com.afarmessage.app.model.ErrorCodes.E2001_FULLTEXT_A11Y_MISSING
+                    ConfigRepository.addLog(LogEntry(category = "APP", title = "长文抓取失败 [$code]", detail = "无障碍服务未连接，无法读取 $pkg 全文", success = false, errorCode = code))
+                    return@withLock
                 }
-                delay(1400)
-                val a11y = AfarAccessibilityService.instance ?: return@withLock
-                val nodeId = fullTextFlows.first().fullTextNodeId.ifBlank { "com.tencent.wework:id/iud" }
-                val texts = a11y.readRecentTextsById(nodeId, maxRecent = 3)
-                for (fullText in texts) {
-                    DagExecutor.dispatchIncoming(
-                        baseMsg.copy(
-                            sourceType = SourceType.APP_FULLTEXT,
-                            title = fullText.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty().ifBlank { title },
-                            body = fullText
-                        )
-                    )
+                val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                val wasInteractive = pm.isInteractive
+                val prevPkg = a11y.currentForegroundPackage()
+                val alreadyInTarget = wasInteractive && prevPkg == pkg
+                val returnMode = fullTextFlows.first().safeReturnMode().uppercase()
+
+                try {
+                    if (!wasInteractive) wakeScreen()
+                    if (!alreadyInTarget) {
+                        val opened = runCatching {
+                            notification.contentIntent?.send()
+                            true
+                        }.getOrDefault(false)
+                        if (!opened) {
+                            runCatching {
+                                packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }?.let { startActivity(it) }
+                            }.onFailure {
+                                AppLogger.error("FullText", com.afarmessage.app.model.ErrorCodes.E2003_FULLTEXT_OPEN_FAILED, "Open $pkg failed", it)
+                            }
+                        }
+                    }
+
+                    // Short-poll every 250ms up to 2500ms instead of fixed delay(1400)
+                    val nodeId = fullTextFlows.first().fullTextNodeId.ifBlank { "com.tencent.wework:id/iud" }
+                    var texts: List<String> = emptyList()
+                    val deadline = System.currentTimeMillis() + 2500L
+                    while (System.currentTimeMillis() < deadline) {
+                        delay(250L)
+                        texts = a11y.readRecentTextsById(nodeId, maxRecent = 3)
+                        if (texts.isNotEmpty()) break
+                    }
+
+                    if (texts.isEmpty()) {
+                        val code = com.afarmessage.app.model.ErrorCodes.E2002_FULLTEXT_NODE_TIMEOUT
+                        ConfigRepository.addLog(LogEntry(category = "APP", title = "长文抓取超时 [$code]", detail = "2.5秒内未找到控件 $nodeId", success = false, errorCode = code))
+                    } else {
+                        for (fullText in texts) {
+                            DagExecutor.dispatchIncoming(
+                                baseMsg.copy(
+                                    sourceType = SourceType.APP_FULLTEXT,
+                                    title = fullText.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty().ifBlank { title },
+                                    body = fullText
+                                )
+                            )
+                        }
+                    }
+                } finally {
+                    // Smart scene restoration after reading full text!
+                    if (returnMode != "STAY" && !alreadyInTarget) {
+                        delay(300L)
+                        when {
+                            returnMode == "HOME" -> a11y.performHome()
+                            !wasInteractive -> {
+                                a11y.performHome()
+                                delay(200L)
+                                a11y.lockScreenIfSupported()
+                            }
+                            prevPkg.isNotBlank() && prevPkg != pkg -> a11y.performBack()
+                            else -> a11y.performHome()
+                        }
+                    }
                 }
             }
         }
@@ -157,6 +229,12 @@ class AfarNotificationListener : NotificationListenerService() {
         @Volatile
         var isConnected: Boolean = false
             private set
+
+        @Volatile
+        private var hadAlertedDisconnect: Boolean = false
+
+        @Volatile
+        private var lastRecoverAlertAt: Long = 0L
 
         // V2 remote reply hook: call replyToCachedMessage(ctx, messageId, "收到")
         private val replyActionCache = ConcurrentHashMap<String, Notification.Action>()

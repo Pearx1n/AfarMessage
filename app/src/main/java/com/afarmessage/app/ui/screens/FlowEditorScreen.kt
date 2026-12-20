@@ -1,7 +1,11 @@
 package com.afarmessage.app.ui.screens
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -38,21 +42,32 @@ import com.afarmessage.app.data.ConfigRepository
 import com.afarmessage.app.engine.DagExecutor
 import com.afarmessage.app.engine.PipelineDsl
 import com.afarmessage.app.model.*
+import com.afarmessage.app.ui.components.rubberVerticalOverscroll
 import com.afarmessage.app.ui.theme.LocalEnteColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 data class InstalledAppInfo(val label: String, val pkg: String, val icon: ImageBitmap? = null)
 
+private data class EditorRefSnapshot(
+    val keywords: List<KeywordTag>,
+    val channels: List<ChannelConfig>,
+    val wolDevices: List<WolDevice>,
+    val jsTasks: List<JsTask>,
+    val performanceMode: Boolean
+)
+
 private enum class EditorSection { COND, PROC, ACT }
 
 private fun isCondNodeType(t: NodeType): Boolean = t in setOf(
-    NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT
+    NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_TIME_WINDOW, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT
 )
 
 private fun isActionNodeType(t: NodeType): Boolean = t in setOf(
-    NodeType.OUTPUT_CHANNEL, NodeType.ACTION_WOL, NodeType.ACTION_DISCARD
+    NodeType.OUTPUT_CHANNEL, NodeType.ACTION_DELAY, NodeType.ACTION_WOL, NodeType.ACTION_DISCARD
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -63,14 +78,61 @@ fun FlowEditorScreen(
 ) {
     val ctx = LocalContext.current
     val c = LocalEnteColors.current
-    val config by ConfigRepository.config.collectAsState()
-    val savedFlow = config.flows.firstOrNull { it.id == flowId } ?: return
+    // Precision subscription: ignore unrelated background changes (todayCount, channelSendCounts, screenWatches)
+    // so typing in FlowEditorScreen is NEVER interrupted by background recompositions!
+    val refFlow = remember {
+        ConfigRepository.config.map {
+            EditorRefSnapshot(it.keywords, it.channels, it.wolDevices, it.jsTasks, it.performanceMode)
+        }.distinctUntilChanged()
+    }
+    val initialSnap = remember {
+        val cur = ConfigRepository.config.value
+        EditorRefSnapshot(cur.keywords, cur.channels, cur.wolDevices, cur.jsTasks, cur.performanceMode)
+    }
+    val config by refFlow.collectAsState(initial = initialSnap)
+    val savedFlow = remember(flowId) { ConfigRepository.config.value.flows.firstOrNull { it.id == flowId } } ?: return
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
     var draft by remember(flowId) { mutableStateOf(savedFlow) }
-    var testPassed by remember { mutableStateOf(false) }
+    var testPassed by remember(flowId) { mutableStateOf(savedFlow.verifiedOnce || savedFlow.whisperSignatureApplied) }
     var lastRunResult by remember { mutableStateOf<PipelineRunResult?>(null) }
+    var showUnsavedExitDialog by remember { mutableStateOf(false) }
+    val isDirty = draft != savedFlow
+
+    // Listen for guided screen-watch region pick returning directly into this FlowEditor!
+    val incomingPick by com.afarmessage.app.service.RegionOverlayController.pickedRegion.collectAsState()
+    LaunchedEffect(incomingPick) {
+        if (incomingPick != null) {
+            val pr = com.afarmessage.app.service.RegionOverlayController.consumePickedRegion()
+            if (pr != null) {
+                val curSw = draft.screenWatch ?: ScreenWatchConfig()
+                val nextPkgs = if (pr.targetPackage.isNotBlank() && pr.targetPackage !in draft.targetPackages) {
+                    draft.targetPackages + pr.targetPackage
+                } else draft.targetPackages
+                draft = draft.copy(
+                    sourceType = SourceType.SCREEN_WATCH,
+                    targetPackages = nextPkgs,
+                    screenWatch = curSw.copy(
+                        fullScreen = pr.fullScreen,
+                        leftRatio = pr.leftRatio,
+                        topRatio = pr.topRatio,
+                        rightRatio = pr.rightRatio,
+                        bottomRatio = pr.bottomRatio,
+                        foregroundOnly = pr.targetPackage.isNotBlank() || curSw.foregroundOnly
+                    )
+                )
+            }
+        }
+    }
+
+    fun requestExit() {
+        if (isDirty) showUnsavedExitDialog = true else onBack()
+    }
+
+    BackHandler(enabled = isDirty) {
+        showUnsavedExitDialog = true
+    }
 
     var addPickerSection by remember { mutableStateOf<EditorSection?>(null) }
     var replaceTargetIndex by remember { mutableStateOf<Int?>(null) }
@@ -102,18 +164,17 @@ fun FlowEditorScreen(
 
     fun mutateDraft(transform: (FlowPipeline) -> FlowPipeline) {
         draft = transform(draft)
-        testPassed = false
     }
 
-    // Partition draft.nodes into exact 3 movable sections:
-    // [0 .. condEnd) = Section ② Conditions
-    // [condEnd .. actionStart) = Section ③ Processing (including optional secondary post-extract filters)
-    // [actionStart .. size) = Section ④ Actions
-    val firstActionIdx = draft.nodes.indexOfFirst { isActionNodeType(it.type) }.let { if (it < 0) draft.nodes.size else it }
-    val condEndIdx = draft.nodes.take(firstActionIdx).takeWhile { isCondNodeType(it.type) }.size
-    val condIndices = (0 until condEndIdx).toList()
-    val procIndices = (condEndIdx until firstActionIdx).toList()
-    val actIndices = (firstActionIdx until draft.nodes.size).toList()
+    // Partition draft.nodes with remember(draft.nodes) so typing in Card Info never recalculates indices!
+    val partitions = remember(draft.nodes) {
+        val firstAct = draft.nodes.indexOfFirst { isActionNodeType(it.type) }.let { if (it < 0) draft.nodes.size else it }
+        val condEnd = draft.nodes.take(firstAct).takeWhile { isCondNodeType(it.type) }.size
+        Triple(condEnd, firstAct, Triple((0 until condEnd).toList(), (condEnd until firstAct).toList(), (firstAct until draft.nodes.size).toList()))
+    }
+    val condEndIdx = partitions.first
+    val firstActionIdx = partitions.second
+    val (condIndices, procIndices, actIndices) = partitions.third
 
     fun sectionOfIndex(idx: Int): EditorSection = when {
         idx < condEndIdx -> EditorSection.COND
@@ -144,10 +205,10 @@ fun FlowEditorScreen(
                     )
                 )
             }
-            draft.copy(nodes = updatedNodes, whisperSignatureApplied = true)
+            draft.copy(nodes = updatedNodes, whisperSignatureApplied = true, verifiedOnce = true)
         } else if (!draft.whisperSignatureApplied) {
-            draft.copy(whisperSignatureApplied = true)
-        } else draft
+            draft.copy(whisperSignatureApplied = true, verifiedOnce = true)
+        } else draft.copy(verifiedOnce = true)
 
         ConfigRepository.updateConfig { cfg ->
             cfg.copy(flows = cfg.flows.map { if (it.id == finalFlow.id) finalFlow else it })
@@ -182,7 +243,7 @@ fun FlowEditorScreen(
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = c.bg, titleContentColor = c.textPrimary),
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(onClick = { requestExit() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回", tint = c.textPrimary)
                     }
                 },
@@ -190,7 +251,7 @@ fun FlowEditorScreen(
                     Column {
                         Text(draft.name.ifBlank { "未命名规则" }, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            if (testPassed) "✓ 测试通过，点击底部保存" else "4 段式智能编排 · 修改后点 ▶ 测试",
+                            if (testPassed) "✓ 可直接保存 · 也可随时点 ▶ 手动测试" else "新建卡片 · 请先点 ▶ 测试通过一次后保存",
                             fontSize = 11.sp,
                             color = if (testPassed) c.green else c.textSecondary
                         )
@@ -207,7 +268,7 @@ fun FlowEditorScreen(
             )
         },
         bottomBar = {
-            Surface(color = c.card, border = BorderStroke(1.dp, c.border)) {
+            Surface(color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.imePadding()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -232,7 +293,7 @@ fun FlowEditorScreen(
                         ),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text(if (testPassed) "✓ 验证通过 · 保存" else "测试通过后保存", fontWeight = FontWeight.SemiBold)
+                        Text(if (testPassed) "✓ 保存卡片" else "首次测试后保存", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -240,7 +301,12 @@ fun FlowEditorScreen(
     ) { padding ->
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().padding(padding).padding(horizontal = 14.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .imePadding()
+                .rubberVerticalOverscroll(enabled = !config.performanceMode)
+                .padding(horizontal = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp)
         ) {
@@ -269,53 +335,32 @@ fun FlowEditorScreen(
             }
 
             // =========================================================================
-            // SECTION ① 卡片信息 (Strict Position 1)
+            // SECTION ① 卡片信息 (Isolated composable to prevent full-page recomposition while typing)
             // =========================================================================
             item(key = "sec_1_info") {
-                SectionContainer(
-                    stepBadge = "①",
-                    title = "卡片信息",
-                    subtitle = "名称、规则序号与后续匹配策略",
-                    accent = c.blue
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = draft.name,
-                            onValueChange = { v -> mutateDraft { it.copy(name = v) } },
-                            label = { Text("卡片名称", fontSize = 12.sp) },
-                            singleLine = true,
-                            modifier = Modifier.weight(1.7f)
-                        )
-                        OutlinedTextField(
-                            value = draft.ruleOrder.toString(),
-                            onValueChange = { v ->
-                                val num = v.filter { it.isDigit() }.toIntOrNull()
-                                if (num != null && num >= 1) mutateDraft { it.copy(ruleOrder = num) }
-                            },
-                            label = { Text("序号 #", fontSize = 12.sp) },
-                            singleLine = true,
-                            modifier = Modifier.weight(0.75f)
-                        )
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("命中后继续向后匹配", fontSize = 13.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
-                            Text(
-                                if (draft.continueOnMatch) "开启：命中本卡后，继续把消息交给后面序号的卡片"
-                                else "关闭(默认)：命中本卡后停止，不再触发后续序号卡片",
-                                fontSize = 11.sp, color = c.textSecondary
-                            )
+                Section1CardInfo(
+                    initialName = draft.name,
+                    initialRuleOrder = draft.ruleOrder,
+                    todayCount = draft.todayCount,
+                    isScreenWatch = draft.isScreenWatchCard(),
+                    continueOnMatch = draft.continueOnMatch,
+                    urgentBypassDnd = draft.urgentBypassDnd,
+                    onNameChange = { v -> mutateDraft { it.copy(name = v) } },
+                    onOrderChange = { num -> mutateDraft { it.copy(ruleOrder = num) } },
+                    onResetCount = {
+                        ConfigRepository.resetFlowCount(draft.id)
+                        draft = draft.copy(todayCount = 0)
+                        Toast.makeText(ctx, "✓ 今日命中计数已清零", Toast.LENGTH_SHORT).show()
+                    },
+                    onModeSwitch = { toWatch ->
+                        mutateDraft {
+                            if (toWatch) it.copy(sourceType = SourceType.SCREEN_WATCH, extraSourceTypes = emptyList(), screenWatch = it.screenWatch ?: ScreenWatchConfig())
+                            else it.copy(sourceType = SourceType.APP_NOTIFICATION, screenWatch = null)
                         }
-                        Switch(
-                            checked = draft.continueOnMatch,
-                            onCheckedChange = { on -> mutateDraft { it.copy(continueOnMatch = on) } }
-                        )
-                    }
-                }
+                    },
+                    onContinueChange = { on -> mutateDraft { it.copy(continueOnMatch = on) } },
+                    onUrgentChange = { on -> mutateDraft { it.copy(urgentBypassDnd = on) } }
+                )
             }
 
             // =========================================================================
@@ -324,10 +369,79 @@ fun FlowEditorScreen(
             item(key = "sec_2_if") {
                 SectionContainer(
                     stepBadge = "②",
-                    title = "如果（触发 + 匹配）",
-                    subtitle = "来源支持多选(或)，条件支持与/或/非及通配符",
-                    accent = c.green
+                    title = if (draft.isScreenWatchCard()) "如果（盯屏区域与变化条件）" else "如果（触发 + 匹配）",
+                    subtitle = if (draft.isScreenWatchCard()) "悬浮划框选区，支持像素/颜色/文本/位置变化检测" else "来源支持多选(或)，条件支持与/或/非及通配符",
+                    accent = if (draft.isScreenWatchCard()) c.purple else c.green
                 ) {
+                    if (draft.isScreenWatchCard()) {
+                        val sw = draft.screenWatch ?: ScreenWatchConfig()
+                        val regionDesc = if (sw.fullScreen) "当前监控区域：全屏 (0,0 → 1,1)"
+                        else "已框选区域：(${"%.2f".format(sw.leftRatio)}, ${"%.2f".format(sw.topRatio)}) → (${"%.2f".format(sw.rightRatio)}, ${"%.2f".format(sw.bottomRatio)})"
+
+                        Button(
+                            onClick = {
+                                if (!Settings.canDrawOverlays(ctx)) {
+                                    Toast.makeText(ctx, "请先开启「悬浮窗」权限以在目标 App 上划框", Toast.LENGTH_LONG).show()
+                                    ctx.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${ctx.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                } else {
+                                    com.afarmessage.app.service.RegionOverlayController.startGuidedPick(ctx)
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = c.purple, contentColor = Color.White),
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("🎯 切到目标 App 划框选区域") }
+
+                        Surface(shape = RoundedCornerShape(10.dp), color = c.bg, border = BorderStroke(1.dp, c.purple.copy(alpha = 0.4f)), modifier = Modifier.fillMaxWidth()) {
+                            Text(regionDesc, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = c.purple, modifier = Modifier.padding(10.dp))
+                        }
+
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (draft.targetPackages.isEmpty()) "目标应用：任意前台 App" else "限定目标应用 (${draft.targetPackages.size})", fontSize = 11.sp, color = c.textSecondary)
+                            TextButton(onClick = { showAppPickerDialog = true }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) { Text("+ 选择应用", fontSize = 12.sp, color = c.purple) }
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("仅目标 App 在前台时监测", fontSize = 12.sp, color = c.textPrimary)
+                            Switch(checked = sw.foregroundOnly, onCheckedChange = { on -> mutateDraft { it.copy(screenWatch = sw.copy(foregroundOnly = on)) } })
+                        }
+
+                        Text("监测变化维度（变量 {{watch_changes}} / {{watch_text}} / {{watch_diff}}）：", fontSize = 11.sp, color = c.textSecondary)
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(selected = sw.watchText, onClick = { mutateDraft { it.copy(screenWatch = sw.copy(watchText = !sw.watchText)) } }, label = { Text("数值/文本", fontSize = 11.sp) })
+                            FilterChip(selected = sw.watchPixelDiff, onClick = { mutateDraft { it.copy(screenWatch = sw.copy(watchPixelDiff = !sw.watchPixelDiff)) } }, label = { Text("画面像素差(A11+)", fontSize = 11.sp) })
+                            FilterChip(selected = sw.watchColor, onClick = { mutateDraft { it.copy(screenWatch = sw.copy(watchColor = !sw.watchColor)) } }, label = { Text("区域颜色(A11+)", fontSize = 11.sp) })
+                            FilterChip(selected = sw.watchPosition, onClick = { mutateDraft { it.copy(screenWatch = sw.copy(watchPosition = !sw.watchPosition)) } }, label = { Text("位置坐标", fontSize = 11.sp) })
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = sw.intervalSeconds.toString(),
+                                onValueChange = { v ->
+                                    val sec = v.filter { it.isDigit() }.toIntOrNull()?.coerceIn(2, 3600) ?: 5
+                                    mutateDraft { it.copy(screenWatch = sw.copy(intervalSeconds = sec)) }
+                                },
+                                label = { Text("检测间隔(秒)", fontSize = 11.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = sw.pixelDiffThreshold.toString(),
+                                onValueChange = { v ->
+                                    val pct = v.toFloatOrNull()?.coerceIn(0.5f, 100f) ?: 5f
+                                    mutateDraft { it.copy(screenWatch = sw.copy(pixelDiffThreshold = pct)) }
+                                },
+                                label = { Text("像素阈值(%)", fontSize = 11.sp) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        OutlinedTextField(
+                            value = sw.matchRegex,
+                            onValueChange = { v -> mutateDraft { it.copy(screenWatch = sw.copy(matchRegex = v)) } },
+                            label = { Text("提取正则 (选填，留空监控区域内全部文字)", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
                     // 2A. Multi-source OR selector
                     Text("触发来源（可多选 · 任一触发即生效）", fontSize = 11.sp, color = c.textSecondary, fontWeight = FontWeight.Medium)
                     Row(
@@ -403,6 +517,17 @@ fun FlowEditorScreen(
                                 modifier = Modifier.weight(1f)
                             )
                         }
+                        val retMode = draft.safeReturnMode().uppercase()
+                        Text("长文读取后动作（默认智能返回原应用或息屏锁屏）", fontSize = 11.sp, color = c.textSecondary)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("SMART" to "智能恢复现场", "HOME" to "返回桌面", "STAY" to "原地不动").forEach { (code, lbl) ->
+                                FilterChip(
+                                    selected = retMode == code,
+                                    onClick = { mutateDraft { it.copy(fullTextReturnMode = code) } },
+                                    label = { Text(lbl, fontSize = 11.sp) }
+                                )
+                            }
+                        }
                     }
 
                     // 2B-2. SIM Slot filter when SMS or CALL is selected
@@ -442,6 +567,8 @@ fun FlowEditorScreen(
                             }
                         }
                     }
+
+                    } // end else (non-ScreenWatch sources)
 
                     HorizontalDivider(color = c.border)
 
@@ -596,6 +723,7 @@ fun FlowEditorScreen(
                                 trace = lastRunResult?.traces?.firstOrNull { it.nodeId == node.id },
                                 badgeText = when (node.type) {
                                     NodeType.OUTPUT_CHANNEL -> "推送"
+                                    NodeType.ACTION_DELAY -> "延迟"
                                     NodeType.ACTION_WOL -> "唤醒"
                                     NodeType.ACTION_DISCARD -> "静默"
                                     else -> "动作"
@@ -649,6 +777,7 @@ fun FlowEditorScreen(
         val options: List<Pair<NodeType, String>> = when (sec) {
             EditorSection.COND -> listOf(
                 NodeType.FILTER_TAGS to "支持 部分匹配 / 全部匹配 / 反向匹配(非) / 忽略丢弃 及 *通配符*",
+                NodeType.FILTER_TIME_WINDOW to "仅在指定时段/星期内匹配，或屏蔽某时段（支持跨午夜）",
                 NodeType.FILTER_LOGIC to "A 且 (B 或 C) / A 且 B 且 C 复合条件",
                 NodeType.FILTER_REGEX to "标准正则表达式过滤",
                 NodeType.FILTER_DEDUP to "按正文或指定字段防重复触发",
@@ -667,6 +796,7 @@ fun FlowEditorScreen(
             )
             EditorSection.ACT -> listOf(
                 NodeType.OUTPUT_CHANNEL to "发送到 Bark / 邮箱 / 钉钉 / 飞书 / 企微等，可选附带电量与信号",
+                NodeType.ACTION_DELAY to "延迟 1～3600 秒后再执行后续动作（如延时补发/延时唤醒）",
                 NodeType.ACTION_WOL to "发送局域网魔术包唤醒电脑或飞牛 NAS（可单独执行或搭配推送）",
                 NodeType.ACTION_DISCARD to "匹配成功后不推送，仅静默记日志或直接丢弃"
             )
@@ -919,13 +1049,34 @@ end_time: 2026-01-01 13:55:00,
         AlertDialog(
             onDismissRequest = { showTestDialog = false },
             containerColor = c.card,
-            title = { Text("测试流程（通过后解锁保存）", color = c.textPrimary, fontSize = 16.sp) },
+            title = { Text("测试流程（可随时手动试跑）", color = c.textPrimary, fontSize = 16.sp) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = { sample = "" },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) { Text("清空", fontSize = 11.sp, color = c.danger) }
+                        OutlinedButton(
+                            onClick = {
+                                val cm = ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                                if (clipText.isNotBlank()) sample = clipText
+                                else Toast.makeText(ctx, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) { Text("粘贴剪贴板", fontSize = 11.sp, color = c.green) }
+                    }
                     OutlinedTextField(
                         value = sample,
                         onValueChange = { sample = it },
-                        label = { Text("粘贴一条样本消息用于测试") },
+                        label = { Text("样本消息（支持一键清空或粘贴）") },
                         modifier = Modifier.fillMaxWidth().height(150.dp)
                     )
                     lastRunResult?.let { r ->
@@ -953,7 +1104,7 @@ end_time: 2026-01-01 13:55:00,
                             dryRun = true
                         )
                         lastRunResult = r
-                        testPassed = r.passed
+                        if (r.passed) testPassed = true
                     }
                 }) { Text("▶ 运行测试", color = c.green) }
             },
@@ -961,6 +1112,117 @@ end_time: 2026-01-01 13:55:00,
                 TextButton(onClick = { showTestDialog = false }) { Text("返回编排") }
             }
         )
+    }
+
+    // Unsaved changes guard dialog
+    if (showUnsavedExitDialog) {
+        AlertDialog(
+            onDismissRequest = { showUnsavedExitDialog = false },
+            containerColor = c.card,
+            title = { Text("有未保存的修改", color = c.textPrimary, fontSize = 15.sp) },
+            text = { Text("当前规则卡片已修改但尚未保存，确定直接退出吗？", fontSize = 13.sp, color = c.textSecondary) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showUnsavedExitDialog = false
+                    onBack()
+                }) { Text("放弃修改退出", color = c.danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUnsavedExitDialog = false }) { Text("继续编辑") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun Section1CardInfo(
+    initialName: String,
+    initialRuleOrder: Int,
+    todayCount: Int,
+    isScreenWatch: Boolean,
+    continueOnMatch: Boolean,
+    urgentBypassDnd: Boolean,
+    onNameChange: (String) -> Unit,
+    onOrderChange: (Int) -> Unit,
+    onResetCount: () -> Unit,
+    onModeSwitch: (Boolean) -> Unit,
+    onContinueChange: (Boolean) -> Unit,
+    onUrgentChange: (Boolean) -> Unit
+) {
+    val c = LocalEnteColors.current
+    var nameText by remember(initialName.isEmpty()) { mutableStateOf(initialName) }
+    var orderText by remember { mutableStateOf(initialRuleOrder.toString()) }
+
+    SectionContainer(
+        stepBadge = "①",
+        title = "卡片信息",
+        subtitle = "类型、名称、规则序号与免打扰策略",
+        accent = c.blue
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = !isScreenWatch, onClick = { onModeSwitch(false) }, label = { Text("消息转发卡片", fontSize = 11.sp) })
+                FilterChip(selected = isScreenWatch, onClick = { onModeSwitch(true) }, label = { Text("盯屏监控卡片", fontSize = 11.sp) })
+            }
+            OutlinedButton(
+                onClick = onResetCount,
+                enabled = todayCount > 0,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                modifier = Modifier.height(30.dp)
+            ) {
+                Text("命中 $todayCount · 清零", fontSize = 11.sp, color = if (todayCount > 0) c.amber else c.textMuted)
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = nameText,
+                onValueChange = { v ->
+                    nameText = v
+                    onNameChange(v)
+                },
+                label = { Text("卡片名称", fontSize = 12.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1.7f)
+            )
+            OutlinedTextField(
+                value = orderText,
+                onValueChange = { v ->
+                    val digits = v.filter { it.isDigit() }
+                    orderText = digits
+                    val num = digits.toIntOrNull()
+                    if (num != null && num >= 1) onOrderChange(num)
+                },
+                label = { Text("序号 #", fontSize = 12.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(0.75f)
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("命中后继续向后匹配", fontSize = 13.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
+                Text(
+                    if (continueOnMatch) "开启：命中本卡后，继续把消息交给后面序号的卡片"
+                    else "关闭(默认)：命中本卡后停止，不再触发后续序号卡片",
+                    fontSize = 11.sp, color = c.textSecondary
+                )
+            }
+            Switch(checked = continueOnMatch, onCheckedChange = onContinueChange)
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("紧急穿透免打扰", fontSize = 13.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
+                Text("开启后，即使在夜间免打扰时段也立即正常推送", fontSize = 11.sp, color = c.textSecondary)
+            }
+            Switch(checked = urgentBypassDnd, onCheckedChange = onUrgentChange)
+        }
     }
 }
 
@@ -1217,6 +1479,19 @@ private fun NodeParamEditDialogV2(
                             Switch(checked = p["invert"] == "true", onCheckedChange = { p["invert"] = it.toString() })
                         }
                     }
+                    NodeType.FILTER_TIME_WINDOW -> {
+                        val mode = (p["mode"] ?: "ALLOW").uppercase()
+                        Text("支持跨午夜时段（如 22:00 至 07:00）：", fontSize = 11.sp, color = c.green)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(selected = mode == "ALLOW", onClick = { p["mode"] = "ALLOW" }, label = { Text("仅时段内放行", fontSize = 11.sp) })
+                            FilterChip(selected = mode == "BLOCK", onClick = { p["mode"] = "BLOCK" }, label = { Text("时段内拦截", fontSize = 11.sp) })
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(value = p["start"] ?: "08:00", onValueChange = { p["start"] = it }, label = { Text("开始 (HH:mm)") }, singleLine = true, modifier = Modifier.weight(1f))
+                            OutlinedTextField(value = p["end"] ?: "22:00", onValueChange = { p["end"] = it }, label = { Text("结束 (HH:mm)") }, singleLine = true, modifier = Modifier.weight(1f))
+                        }
+                        OutlinedTextField(value = p["days"] ?: "1,2,3,4,5,6,7", onValueChange = { p["days"] = it }, label = { Text("生效星期 (1=周一..7=周日)") }, singleLine = true)
+                    }
                     NodeType.FILTER_DEDUP -> {
                         Text("防止短时间内重复推送相同内容：", fontSize = 11.sp, color = c.textSecondary)
                         OutlinedTextField(value = p["dedupField"].orEmpty(), onValueChange = { p["dedupField"] = it }, label = { Text("去重依据字段 (留空=正文，填 title 或 msg_no)") }, singleLine = true)
@@ -1281,6 +1556,15 @@ private fun NodeParamEditDialogV2(
                         if (p["globalTaskId"].isNullOrBlank()) {
                             OutlinedTextField(value = p["script"].orEmpty(), onValueChange = { p["script"] = it }, label = { Text("JS 加工代码 (inputText -> 返回新文本)") }, modifier = Modifier.height(120.dp))
                         }
+                    }
+                    NodeType.ACTION_DELAY -> {
+                        Text("延迟指定秒数后继续执行后续动作（试跑时自动跳过等待）：", fontSize = 11.sp, color = c.amber)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("5", "15", "30", "60").forEach { s ->
+                                FilterChip(selected = p["seconds"] == s, onClick = { p["seconds"] = s }, label = { Text("${s}秒", fontSize = 11.sp) })
+                            }
+                        }
+                        OutlinedTextField(value = p["seconds"] ?: "5", onValueChange = { p["seconds"] = it.filter { ch -> ch.isDigit() } }, label = { Text("自定义延迟秒数 (1-3600)") }, singleLine = true)
                     }
                     NodeType.ACTION_WOL -> {
                         Text("点选已保存的局域网设备，或手动填写 MAC 地址：", fontSize = 11.sp, color = c.green)

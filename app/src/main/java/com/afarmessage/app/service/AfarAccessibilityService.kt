@@ -24,7 +24,11 @@ class AfarAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        ConfigRepository.addLog(LogEntry(category = "SYSTEM", title = "无障碍服务已连接", detail = "全文抓取与定时脚本引擎已就绪", success = true))
+        ConfigRepository.addLog(LogEntry(category = "SYSTEM", title = "无障碍服务已连接", detail = "全文抓取与自动化引擎已就绪", success = true))
+        if (hadAlertedDisconnect) {
+            hadAlertedDisconnect = false
+            notifyRecovered("无障碍服务已重新连接恢复正常")
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -42,17 +46,43 @@ class AfarAccessibilityService : AccessibilityService() {
     }
 
     private fun notifyDisconnect(reason: String) {
-        ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = "无障碍服务异常", detail = reason, success = false))
+        val code = com.afarmessage.app.model.ErrorCodes.E1002_A11Y_DISCONNECTED
+        AppLogger.warn("A11yService", code, reason)
+        ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = "无障碍服务异常", detail = reason, success = false, errorCode = code))
+        val wd = ConfigRepository.config.value.watchdog
+        if (wd.serviceDisconnectAlert && !hadAlertedDisconnect) {
+            hadAlertedDisconnect = true
+            val ch = ConfigRepository.config.value.channels.firstOrNull { it.id == wd.alertChannelId }
+                ?: ConfigRepository.config.value.channels.firstOrNull { it.enabled }
+            if (ch != null) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    ChannelSender.send(ch, "彼信守护告警 [$code]：无障碍断开", reason)
+                }
+            }
+        }
+    }
+
+    private fun notifyRecovered(reason: String) {
+        AppLogger.info("A11yService", reason)
+        ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = "彼信守护已恢复", detail = reason, success = true))
         val wd = ConfigRepository.config.value.watchdog
         if (wd.serviceDisconnectAlert) {
             val ch = ConfigRepository.config.value.channels.firstOrNull { it.id == wd.alertChannelId }
                 ?: ConfigRepository.config.value.channels.firstOrNull { it.enabled }
             if (ch != null) {
                 CoroutineScope(Dispatchers.IO).launch {
-                    ChannelSender.send(ch, "彼信守护告警：服务断开", reason)
+                    ChannelSender.send(ch, "彼信守护已恢复", reason)
                 }
             }
         }
+    }
+
+    fun currentForegroundPackage(): String = rootInActiveWindow?.packageName?.toString().orEmpty()
+
+    fun lockScreenIfSupported(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN) }.getOrDefault(false)
+        } else false
     }
 
     fun readRecentTextsById(viewId: String, maxRecent: Int = 3): List<String> {
@@ -236,5 +266,8 @@ class AfarAccessibilityService : AccessibilityService() {
         @Volatile
         var instance: AfarAccessibilityService? = null
             private set
+
+        @Volatile
+        private var hadAlertedDisconnect: Boolean = false
     }
 }

@@ -11,10 +11,31 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import com.afarmessage.app.model.ErrorCodes
+import com.afarmessage.app.service.AppLogger
+import org.json.JSONObject
 import org.mozilla.javascript.Context as RhinoContext
+import org.mozilla.javascript.ContextFactory
 import org.mozilla.javascript.ScriptableObject
 
 object RhinoJsEngine {
+
+    private class TimeoutContext(factory: ContextFactory, val deadlineMs: Long) : RhinoContext(factory)
+    private class ScriptTimeoutError : Error("[${ErrorCodes.E6002_JS_TIMEOUT}] JS 脚本执行超过 20 秒已自动熔断")
+
+    private val timeoutFactory = object : ContextFactory() {
+        override fun makeContext(): RhinoContext {
+            val cx = TimeoutContext(this, System.currentTimeMillis() + 20_000L)
+            cx.instructionObserverThreshold = 10_000
+            return cx
+        }
+        override fun observeInstructionCount(cx: RhinoContext?, instructionCount: Int) {
+            val tcx = cx as? TimeoutContext ?: return
+            if (System.currentTimeMillis() > tcx.deadlineMs) {
+                throw ScriptTimeoutError()
+            }
+        }
+    }
 
     data class JsRunResult(
         val success: Boolean,
@@ -25,7 +46,7 @@ object RhinoJsEngine {
 
     fun runScript(script: String, inputText: String = "", taskName: String = "JS脚本"): JsRunResult {
         val logs = mutableListOf<String>()
-        val rhino = RhinoContext.enter()
+        val rhino = timeoutFactory.enterContext()
         return try {
             rhino.optimizationLevel = -1 // Required on Android (Dalvik/ART)
             val scope = rhino.initStandardObjects()
@@ -104,18 +125,38 @@ object RhinoJsEngine {
             AfarAccessibilityService.instance?.swipeRatio(x1, y1, x2, y2, ms) ?: false
         fun findText(text: String): Boolean = AfarAccessibilityService.instance?.hasText(text) ?: false
 
+        private fun applyHeaders(builder: Request.Builder, headersJson: String) {
+            if (headersJson.isBlank() || headersJson.trim() == "{}") return
+            runCatching {
+                val obj = JSONObject(headersJson)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val v = obj.optString(k, "")
+                    if (k.isNotBlank() && v.isNotBlank()) builder.header(k, v)
+                }
+            }
+        }
+
         fun httpGet(url: String, headersJson: String): String = runCatching {
-            val req = Request.Builder().url(url).get().build()
-            ChannelSender.httpClient.newCall(req).execute().use { it.body?.string().orEmpty() }
-        }.getOrElse { "ERR: ${it.message}" }
+            val builder = Request.Builder().url(url).get()
+            applyHeaders(builder, headersJson)
+            ChannelSender.httpClient.newCall(builder.build()).execute().use { it.body?.string().orEmpty() }
+        }.getOrElse {
+            AppLogger.warn("RhinoJs", ErrorCodes.E6003_JS_HTTP_FAIL, "httpGet failed: ${it.message}")
+            "ERR: ${it.message}"
+        }
 
         fun httpPostJson(url: String, body: String, headersJson: String): String = runCatching {
-            val req = Request.Builder()
+            val builder = Request.Builder()
                 .url(url)
                 .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-            ChannelSender.httpClient.newCall(req).execute().use { it.body?.string().orEmpty() }
-        }.getOrElse { "ERR: ${it.message}" }
+            applyHeaders(builder, headersJson)
+            ChannelSender.httpClient.newCall(builder.build()).execute().use { it.body?.string().orEmpty() }
+        }.getOrElse {
+            AppLogger.warn("RhinoJs", ErrorCodes.E6003_JS_HTTP_FAIL, "httpPostJson failed: ${it.message}")
+            "ERR: ${it.message}"
+        }
 
         fun wol(mac: String, broadcastIp: String): Boolean {
             val res = runBlocking { com.afarmessage.app.service.WolService.wake(mac, broadcastIp) }

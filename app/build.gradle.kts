@@ -22,8 +22,8 @@ android {
         applicationId = "com.afarmessage.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.8.2"
+        versionCode = 16
+        versionName = "1.9.1"
 
         vectorDrawables {
             useSupportLibrary = true

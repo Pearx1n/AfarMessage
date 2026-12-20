@@ -1,4 +1,4 @@
-package com.afarmessage.app.ui.screens
+﻿package com.afarmessage.app.ui.screens
 
 import android.content.Intent
 import android.net.Uri
@@ -53,11 +53,14 @@ import com.afarmessage.app.engine.ChannelSender
 import com.afarmessage.app.engine.RhinoJsEngine
 import com.afarmessage.app.model.*
 import com.afarmessage.app.service.*
+import com.afarmessage.app.ui.components.AppRoute
+import com.afarmessage.app.ui.components.BookPageRouter
 import com.afarmessage.app.ui.components.EnteCardBottomSheet
 import com.afarmessage.app.ui.components.PulseTaskCard
 import com.afarmessage.app.ui.components.RecycleBinPiPDialog
 import com.afarmessage.app.ui.components.ReportServiceDialog
 import com.afarmessage.app.ui.components.ScreenWatchDialog
+import com.afarmessage.app.ui.components.rubberVerticalOverscroll
 import com.afarmessage.app.ui.components.WolManagerDialog
 import com.afarmessage.app.ui.components.triggerHaptic
 import com.afarmessage.app.ui.theme.LocalEnteColors
@@ -82,6 +85,7 @@ fun MainScreen(
     onRequestImportConfig: () -> Unit,
     onRequestExportCard: (String, String) -> Unit,
     onRequestImportCard: () -> Unit,
+    onRequestExportDiagLog: () -> Unit = {},
     onRequestRuntimePerms: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -141,6 +145,8 @@ fun MainScreen(
     var showScreenWatchDialog by remember { mutableStateOf(false) }
     var lastPickedRegion by remember { mutableStateOf<PickedRegionResult?>(null) }
     var showReportDialog by remember { mutableStateOf(false) }
+    var showProxyDialog by remember { mutableStateOf(false) }
+    var showLangDialog by remember { mutableStateOf(false) }
 
     // Auto-reopen ScreenWatchDialog when user finishes drawing a box on another App!
     val incomingRegion by RegionOverlayController.pickedRegion.collectAsState()
@@ -153,6 +159,7 @@ fun MainScreen(
     var runtimeSnap by remember { mutableStateOf(RuntimeMetrics.sample(ctx)) }
     var editingChannel by remember { mutableStateOf<ChannelConfig?>(null) }
     var editingJsTask by remember { mutableStateOf<JsTask?>(null) }
+    var selectedLogDetail by remember { mutableStateOf<LogEntry?>(null) }
 
     // Log multi-select state (triggered by long-press on any log item)
     var logMultiSelect by remember { mutableStateOf(false) }
@@ -173,6 +180,7 @@ fun MainScreen(
         SourceType.APP_NOTIFICATION, SourceType.APP_FULLTEXT -> c.green
         SourceType.SMS -> c.blue
         SourceType.CALL -> c.amber
+        SourceType.SCREEN_WATCH -> c.purple
         SourceType.SCHEDULE -> c.purple
     }
 
@@ -180,6 +188,7 @@ fun MainScreen(
         SourceType.APP_NOTIFICATION, SourceType.APP_FULLTEXT -> Icons.Default.Apps
         SourceType.SMS -> Icons.Default.Sms
         SourceType.CALL -> Icons.Default.Call
+        SourceType.SCREEN_WATCH -> Icons.Default.Visibility
         SourceType.SCHEDULE -> Icons.Default.Code
     }
 
@@ -187,6 +196,7 @@ fun MainScreen(
         "APP", "FLOW" -> "软件" to c.green
         "SMS" -> "短信" to c.blue
         "CALL" -> "电话" to c.amber
+        "WATCH" -> "盯屏" to c.purple
         "SCRIPT" -> "脚本" to c.purple
         "WATCHDOG" -> "守护" to c.danger
         else -> "系统" to c.textSecondary
@@ -199,23 +209,80 @@ fun MainScreen(
         ChannelType.TELEGRAM -> !ch.settings["token"].isNullOrBlank() && !ch.settings["chatId"].isNullOrBlank()
         ChannelType.PUSHPLUS -> !ch.settings["token"].isNullOrBlank()
         ChannelType.SERVERCHAN -> !ch.settings["sendKey"].isNullOrBlank()
+        ChannelType.NTFY -> !ch.settings["topic"].isNullOrBlank()
+        ChannelType.GOTIFY -> !ch.settings["url"].isNullOrBlank() && !ch.settings["token"].isNullOrBlank()
     }
 
     fun isFlowUsable(flow: FlowPipeline): Boolean {
-        val outNodes = flow.nodes.filter { it.type == NodeType.OUTPUT_CHANNEL && !it.bypassed }
-        if (outNodes.isEmpty()) return false
-        val targetIds = outNodes.flatMap { it.params["channelIds"].orEmpty().split(",") }.filter { it.isNotBlank() }
-        return targetIds.any { id ->
-            val ch = config.channels.firstOrNull { it.id == id || it.name == id }
-            ch != null && ch.enabled && isChannelUsable(ch)
+        val activeActions = flow.nodes.filter { !it.bypassed }
+        val hasValidWol = activeActions.any { it.type == NodeType.ACTION_WOL && (!it.params["mac"].isNullOrBlank() || !it.params["wolDeviceId"].isNullOrBlank()) }
+        val hasDiscard = activeActions.any { it.type == NodeType.ACTION_DISCARD }
+        val outNodes = activeActions.filter { it.type == NodeType.OUTPUT_CHANNEL }
+        val hasValidChannel = outNodes.flatMap { it.params["channelIds"].orEmpty().split(",") }
+            .filter { it.isNotBlank() }
+            .any { id ->
+                val ch = config.channels.firstOrNull { it.id == id || it.name == id }
+                ch != null && ch.enabled && isChannelUsable(ch)
+            }
+        return hasValidChannel || hasValidWol || hasDiscard
+    }
+
+    val activeRoute: AppRoute = when {
+        editingFlowId != null -> AppRoute.FlowEditor(editingFlowId!!)
+        editingChannel != null -> AppRoute.ChannelEditor(editingChannel!!)
+        editingJsTask != null -> AppRoute.ScriptEditor(editingJsTask!!)
+        selectedLogDetail != null -> AppRoute.LogDetail(selectedLogDetail!!)
+        showWolDialog -> AppRoute.WolManager
+        showWatchdogDialog -> AppRoute.WatchdogSettings
+        showPermDialog -> AppRoute.PermissionsGuide
+        showKeywordsDialog -> AppRoute.KeywordsManager
+        showReportDialog -> AppRoute.ReportSettings
+        showProxyDialog -> AppRoute.ProxySettings
+        else -> AppRoute.Home
+    }
+
+    fun closeSecondaryRoute() {
+        if (showPermDialog && !config.hasCompletedOnboarding) {
+            ConfigRepository.updateConfig { it.copy(hasCompletedOnboarding = true) }
         }
+        editingFlowId = null
+        editingChannel = null
+        editingJsTask = null
+        selectedLogDetail = null
+        showWolDialog = false
+        showWatchdogDialog = false
+        showPermDialog = false
+        showKeywordsDialog = false
+        showReportDialog = false
+        showProxyDialog = false
     }
 
-    editingFlowId?.let { fid ->
-        FlowEditorScreen(flowId = fid, onBack = { editingFlowId = null })
-        return
-    }
-
+    BookPageRouter(
+        currentRoute = activeRoute,
+        performanceMode = config.performanceMode,
+        onBack = { closeSecondaryRoute() }
+    ) { route ->
+        when (route) {
+            is AppRoute.FlowEditor -> FlowEditorScreen(flowId = route.flowId, onBack = { editingFlowId = null })
+            is AppRoute.ChannelEditor -> ChannelEditorScreen(initialChannel = route.channel, performanceMode = config.performanceMode, onBack = { editingChannel = null })
+            is AppRoute.ScriptEditor -> ScriptEditorScreen(initialTask = route.task, performanceMode = config.performanceMode, onBack = { editingJsTask = null })
+            is AppRoute.LogDetail -> LogDetailScreen(log = route.log, performanceMode = config.performanceMode, onBack = { selectedLogDetail = null })
+            AppRoute.WolManager -> WolManagerScreen(config = config, onBack = { showWolDialog = false })
+            AppRoute.WatchdogSettings -> WatchdogSettingsScreen(config = config, permItems = permItems, onBack = { showWatchdogDialog = false })
+            AppRoute.PermissionsGuide -> PermissionsGuideScreen(
+                permItems = permItems,
+                performanceMode = config.performanceMode,
+                onRequestRuntimePerms = onRequestRuntimePerms,
+                onRefresh = { permItems = PermissionChecker.inspectAll(ctx) },
+                onBack = {
+                    ConfigRepository.updateConfig { it.copy(hasCompletedOnboarding = true) }
+                    showPermDialog = false
+                }
+            )
+            AppRoute.KeywordsManager -> KeywordsManagerScreen(config = config, onBack = { showKeywordsDialog = false })
+            AppRoute.ReportSettings -> ReportSettingsScreen(config = config, onBack = { showReportDialog = false })
+            AppRoute.ProxySettings -> ProxySettingsScreen(config = config, onBack = { showProxyDialog = false })
+            AppRoute.Home -> {
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -227,6 +294,7 @@ fun MainScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .rubberVerticalOverscroll(enabled = !config.performanceMode)
                         .verticalScroll(rememberScrollState())
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -257,14 +325,69 @@ fun MainScreen(
                         showWolDialog = true
                         scope.launch { drawerState.close() }
                     }
-                    DrawerItem(
-                        icon = Icons.Default.Visibility,
-                        title = "123木头人 (盯屏监控)",
-                        badge = "${config.screenWatches.count { it.enabled }} 运行",
-                        badgeColor = c.purple
+                    // Screen Watch has been unified into the main card categories (全部/软件/短信/电话/盯屏/脚本)
+                    val gp = config.globalProxy ?: ProxyConfig()
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = c.bg,
+                        border = BorderStroke(1.dp, if (gp.enabled) c.green.copy(alpha = 0.45f) else c.border),
+                        onClick = {
+                            showProxyDialog = true
+                            scope.launch { drawerState.close() }
+                        },
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        showScreenWatchDialog = true
-                        scope.launch { drawerState.close() }
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("分流代理 (HTTP/SOCKS5)", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                                Text(
+                                    if (gp.enabled && gp.host.isNotBlank()) "${gp.type} · ${gp.host}:${gp.port} · 点击配置"
+                                    else if (gp.host.isNotBlank()) "已关闭 (${gp.host}:${gp.port}) · 点击配置"
+                                    else "直连 · 点击配置代理地址",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (gp.enabled) c.green else c.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Switch(
+                                checked = gp.enabled,
+                                onCheckedChange = { on ->
+                                    if (on && gp.host.isBlank()) {
+                                        Toast.makeText(ctx, "请先填写代理服务器地址与端口", Toast.LENGTH_SHORT).show()
+                                        showProxyDialog = true
+                                        scope.launch { drawerState.close() }
+                                    } else {
+                                        ConfigRepository.updateConfig { it.copy(globalProxy = gp.copy(enabled = on)) }
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(checkedTrackColor = c.green, checkedThumbColor = Color.White)
+                            )
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("夜间免打扰 (23:00–07:00)", fontSize = 13.sp, color = c.textPrimary)
+                            Text("开启后非紧急卡片自动静默降级推送", fontSize = 10.sp, color = c.textSecondary)
+                        }
+                        Switch(
+                            checked = config.dndEnabled,
+                            onCheckedChange = { on ->
+                                ConfigRepository.updateConfig { cfg ->
+                                    val wins = if (cfg.dndWindows.isNullOrEmpty()) listOf(DndWindow()) else cfg.dndWindows
+                                    cfg.copy(dndEnabled = on, dndWindows = wins)
+                                }
+                            }
+                        )
                     }
 
                     HorizontalDivider(color = c.border, modifier = Modifier.padding(vertical = 6.dp))
@@ -375,6 +498,10 @@ fun MainScreen(
                         scope.launch { drawerState.close() }
                         onRequestImportConfig()
                     }
+                    DrawerItem(icon = Icons.Default.BugReport, title = "导出脱敏运行日志 (.log)") {
+                        scope.launch { drawerState.close() }
+                        onRequestExportDiagLog()
+                    }
 
                     DrawerItem(
                         icon = Icons.Default.DarkMode,
@@ -410,6 +537,19 @@ fun MainScreen(
                         Switch(checked = config.performanceMode, onCheckedChange = { on -> ConfigRepository.updateConfig { it.copy(performanceMode = on) } })
                     }
 
+                    DrawerItem(
+                        icon = Icons.Default.Language,
+                        title = "语言 / Language",
+                        badge = when (LocaleHelper.getSavedLanguage(ctx)) {
+                            "EN" -> "English"
+                            "ZH" -> "简体中文"
+                            else -> "跟随系统"
+                        },
+                        badgeColor = c.blue
+                    ) {
+                        showLangDialog = true
+                        scope.launch { drawerState.close() }
+                    }
                     DrawerItem(icon = Icons.Default.SystemUpdate, title = "检查 GitHub 更新") {
                         showUpdateDialog = true
                         scope.launch { drawerState.close() }
@@ -530,13 +670,30 @@ fun MainScreen(
                                 val src = when (typeFilter) {
                                     "sms" -> SourceType.SMS
                                     "call" -> SourceType.CALL
+                                    "watch" -> SourceType.SCREEN_WATCH
                                     else -> SourceType.APP_NOTIFICATION
                                 }
                                 val newFlow = FlowPipeline(
                                     ruleOrder = ConfigRepository.nextRuleOrder(),
                                     name = "新建${src.label}任务",
                                     sourceType = src,
+                                    screenWatch = if (src == SourceType.SCREEN_WATCH) ScreenWatchConfig() else null,
                                     nodes = listOf(FlowNode(type = NodeType.OUTPUT_CHANNEL, label = "渠道输出"))
+                                )
+                                ConfigRepository.updateConfig { it.copy(flows = (it.flows + newFlow).sortedBy { f -> f.ruleOrder }) }
+                                editingFlowId = newFlow.id
+                            }
+                            FabDrawerPill("新建盯屏卡片", Icons.Default.Visibility, c.purple) {
+                                showFabMenu = false
+                                val newFlow = FlowPipeline(
+                                    ruleOrder = ConfigRepository.nextRuleOrder(),
+                                    name = "新建盯屏监控任务",
+                                    sourceType = SourceType.SCREEN_WATCH,
+                                    screenWatch = ScreenWatchConfig(),
+                                    nodes = listOf(
+                                        FlowNode(type = NodeType.FORMAT_TEMPLATE, label = "盯屏变化模板", params = mapOf("title" to "盯屏变化 · {{sender}}", "body" to "{{watch_changes}}")),
+                                        FlowNode(type = NodeType.OUTPUT_CHANNEL, label = "渠道输出")
+                                    )
                                 )
                                 ConfigRepository.updateConfig { it.copy(flows = (it.flows + newFlow).sortedBy { f -> f.ruleOrder }) }
                                 editingFlowId = newFlow.id
@@ -635,6 +792,7 @@ fun MainScreen(
                                     Triple("app", "软件", Icons.Default.Apps to c.green),
                                     Triple("sms", "短信", Icons.Default.Sms to c.blue),
                                     Triple("call", "电话", Icons.Default.Call to c.amber),
+                                    Triple("watch", "盯屏", Icons.Default.Visibility to c.purple),
                                     Triple("script", "脚本", Icons.Default.Code to c.purple)
                                 ).forEach { (k, lbl, iconColor) ->
                                     val on = typeFilter == k
@@ -674,9 +832,11 @@ fun MainScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // Main Content Body
+                // Main Content Body with tactile rubber-band overscroll
                 LazyColumn(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .rubberVerticalOverscroll(enabled = !config.performanceMode),
                     verticalArrangement = Arrangement.spacedBy(if (config.cardLayoutMode == CardLayoutMode.COMPACT) 6.dp else 10.dp),
                     contentPadding = PaddingValues(bottom = 86.dp)
                 ) {
@@ -737,6 +897,8 @@ fun MainScreen(
                                             onClick = {
                                                 if (logMultiSelect) {
                                                     selectedLogIds = if (checked) selectedLogIds - log.id else selectedLogIds + log.id
+                                                } else {
+                                                    selectedLogDetail = log
                                                 }
                                             },
                                             onLongClick = {
@@ -841,11 +1003,13 @@ fun MainScreen(
 
                         TopToolbarMode.TYPES -> {
                             val matchingFlows = if (typeFilter == "script") emptyList() else config.flows.filter { f ->
+                                val srcs = f.allSourceTypes()
                                 val matchT = when (typeFilter) {
                                     "all" -> true
-                                    "app" -> f.sourceType == SourceType.APP_NOTIFICATION || f.sourceType == SourceType.APP_FULLTEXT
-                                    "sms" -> f.sourceType == SourceType.SMS
-                                    "call" -> f.sourceType == SourceType.CALL
+                                    "app" -> SourceType.APP_NOTIFICATION in srcs || SourceType.APP_FULLTEXT in srcs
+                                    "sms" -> SourceType.SMS in srcs
+                                    "call" -> SourceType.CALL in srcs
+                                    "watch" -> SourceType.SCREEN_WATCH in srcs
                                     else -> false
                                 }
                                 matchT && (searchQuery.isBlank() || f.name.contains(searchQuery, true))
@@ -957,6 +1121,11 @@ fun MainScreen(
                 Toast.makeText(ctx, "已置顶为 #$newOrd", Toast.LENGTH_SHORT).show()
                 longPressedFlow = null
             },
+            onResetCount = {
+                ConfigRepository.resetFlowCount(f.id)
+                Toast.makeText(ctx, "✓ 「${f.name}」命中计数已清零", Toast.LENGTH_SHORT).show()
+                longPressedFlow = null
+            },
             onPulseTest = { ConfigRepository.emitCardPulse(f.id); longPressedFlow = null },
             onMoveToTrash = {
                 longPressedFlow = null
@@ -966,9 +1135,7 @@ fun MainScreen(
         )
     }
 
-    if (showWolDialog) WolManagerDialog(config = config, onDismiss = { showWolDialog = false })
     if (showScreenWatchDialog) ScreenWatchDialog(config = config, pickedRegion = lastPickedRegion, onDismiss = { showScreenWatchDialog = false })
-    if (showReportDialog) ReportServiceDialog(config = config, onDismiss = { showReportDialog = false })
 
     quickRenameFlow?.let { f ->
         var title by remember { mutableStateOf(f.name) }
@@ -1067,317 +1234,39 @@ fun MainScreen(
         )
     }
 
-    // ==================== PERMISSION GUIDE (AUTO-REFRESHED ON RESUME) ====================
-    if (showPermDialog) {
+    if (showLangDialog) {
+        val curLang = LocaleHelper.getSavedLanguage(ctx)
+        var picked by remember { mutableStateOf(curLang) }
         AlertDialog(
-            onDismissRequest = {
-                ConfigRepository.updateConfig { it.copy(hasCompletedOnboarding = true) }
-                showPermDialog = false
-            },
+            onDismissRequest = { showLangDialog = false },
             containerColor = c.card,
-            title = { Text(if (!config.hasCompletedOnboarding) "欢迎使用彼信 · 权限引导" else "权限与后台状态（切回自动刷新）", color = c.textPrimary, fontSize = 15.sp) },
+            title = { Text("语言 / Language", color = c.textPrimary, fontSize = 16.sp) },
             text = {
-                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    permItems.forEach { item ->
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = c.bg,
-                            border = BorderStroke(1.dp, if (item.granted) c.green.copy(alpha = 0.35f) else c.danger.copy(alpha = 0.4f)),
-                            onClick = { PermissionChecker.openPermissionPage(ctx, item.key) }
-                        ) {
-                            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(item.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
-                                    Text(item.statusText, fontSize = 11.sp, color = if (item.granted) c.green else c.danger)
-                                }
-                                Text(if (item.granted) "✓" else "去开启 →", fontSize = 12.sp, color = if (item.granted) c.green else c.danger)
-                            }
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("已开启系统「应用自启动」", fontSize = 12.sp, color = c.textPrimary)
-                        Switch(checked = config.autoStartConfirmed, onCheckedChange = { ok ->
-                            ConfigRepository.updateConfig { it.copy(autoStartConfirmed = ok) }
-                            permItems = PermissionChecker.inspectAll(ctx)
-                        })
-                    }
-                    OutlinedButton(onClick = { onRequestRuntimePerms() }, modifier = Modifier.fillMaxWidth()) { Text("一键申请短信 / 通话 / 通知权限") }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    ConfigRepository.updateConfig { it.copy(hasCompletedOnboarding = true) }
-                    showPermDialog = false
-                }) { Text("完成") }
-            }
-        )
-    }
-
-    // ==================== WATCHDOG DIALOG ====================
-    if (showWatchdogDialog) {
-        val wd = config.watchdog
-        var lowBat by remember { mutableStateOf(wd.lowBatteryEnabled) }
-        var threshold by remember { mutableStateOf(wd.lowBatteryThreshold.toString()) }
-        var discAlert by remember { mutableStateOf(wd.serviceDisconnectAlert) }
-        var permAlert by remember { mutableStateOf(wd.permissionRevokeAlert) }
-        var alertChId by remember { mutableStateOf(wd.alertChannelId) }
-        var hbOn by remember { mutableStateOf(wd.heartbeatEnabled) }
-        var hbUrl by remember { mutableStateOf(wd.heartbeatUrl) }
-        var hbMin by remember { mutableStateOf(wd.heartbeatIntervalMinutes.toString()) }
-        val bgItem = permItems.firstOrNull { it.key == "battery" }
-        val autoItem = permItems.firstOrNull { it.key == "autostart" }
-
-        AlertDialog(
-            onDismissRequest = { showWatchdogDialog = false },
-            containerColor = c.card,
-            title = { Text("进程守护 · 自启动 · 心跳", color = c.textPrimary, fontSize = 16.sp) },
-            text = {
-                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Surface(shape = RoundedCornerShape(10.dp), color = c.bg, border = BorderStroke(1.dp, c.border)) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("允许后台无限制运行", fontSize = 12.sp, color = c.textPrimary)
-                                Text(bgItem?.statusText ?: "待检测", fontSize = 11.sp, color = if (bgItem?.granted == true) c.green else c.danger)
-                            }
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("应用自启动状态", fontSize = 12.sp, color = c.textPrimary)
-                                Text(autoItem?.statusText ?: "待确认", fontSize = 11.sp, color = if (autoItem?.granted == true) c.green else c.danger)
-                            }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(onClick = { PermissionChecker.openPermissionPage(ctx, "battery") }, modifier = Modifier.weight(1f)) { Text("后台设置", fontSize = 11.sp) }
-                                OutlinedButton(onClick = { PermissionChecker.openVendorAutoStart(ctx) }, modifier = Modifier.weight(1f)) { Text("自启动", fontSize = 11.sp) }
-                            }
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("低电量预警", fontSize = 13.sp, color = c.textPrimary)
-                        Switch(checked = lowBat, onCheckedChange = { lowBat = it })
-                    }
-                    OutlinedTextField(value = threshold, onValueChange = { threshold = it }, label = { Text("低电量阈值 (%)") }, singleLine = true)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("服务断开 / 划掉告警", fontSize = 13.sp, color = c.textPrimary)
-                        Switch(checked = discAlert, onCheckedChange = { discAlert = it })
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("权限撤回巡检告警", fontSize = 13.sp, color = c.textPrimary)
-                        Switch(checked = permAlert, onCheckedChange = { permAlert = it })
-                    }
-                    Text("守护告警接收通道（低电量/断开/权限撤回推送到此通道）：", fontSize = 11.sp, color = c.green)
-                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilterChip(
-                            selected = alertChId.isBlank(),
-                            onClick = { alertChId = "" },
-                            label = { Text("默认首条启用通道", fontSize = 11.sp) }
-                        )
-                        config.channels.forEach { ch ->
-                            FilterChip(
-                                selected = alertChId == ch.id,
-                                onClick = { alertChId = ch.id },
-                                label = { Text(ch.name, fontSize = 11.sp) }
-                            )
-                        }
-                    }
-                    HorizontalDivider(color = c.border)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("外部心跳上报", fontSize = 13.sp, color = c.textPrimary)
-                        Switch(checked = hbOn, onCheckedChange = { hbOn = it })
-                    }
-                    OutlinedTextField(value = hbUrl, onValueChange = { hbUrl = it }, label = { Text("心跳 URL") }, singleLine = true)
-                    OutlinedTextField(value = hbMin, onValueChange = { hbMin = it }, label = { Text("上报间隔 (分钟)") }, singleLine = true)
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    ConfigRepository.updateConfig {
-                        it.copy(
-                            watchdog = it.watchdog.copy(
-                                lowBatteryEnabled = lowBat,
-                                lowBatteryThreshold = threshold.toIntOrNull() ?: 20,
-                                serviceDisconnectAlert = discAlert,
-                                permissionRevokeAlert = permAlert,
-                                alertChannelId = alertChId,
-                                heartbeatEnabled = hbOn,
-                                heartbeatUrl = hbUrl.trim(),
-                                heartbeatIntervalMinutes = hbMin.toIntOrNull() ?: 20
-                            )
-                        )
-                    }
-                    showWatchdogDialog = false
-                }) { Text("保存") }
-            },
-            dismissButton = { TextButton(onClick = { showWatchdogDialog = false }) { Text("取消") } }
-        )
-    }
-
-    // ==================== KEYWORD LIBRARY ====================
-    if (showKeywordsDialog) {
-        var newName by remember { mutableStateOf("") }
-        var newVal by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { showKeywordsDialog = false },
-            containerColor = c.card,
-            title = { Text("常用关键词库", color = c.textPrimary, fontSize = 16.sp) },
-            text = {
-                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    config.keywords.forEach { kw ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(kw.name, fontSize = 13.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
-                                Text(kw.value, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            IconButton(onClick = {
-                                ConfigRepository.updateConfig { cfg -> cfg.copy(keywords = cfg.keywords.filterNot { it.id == kw.id }) }
-                            }) { Icon(Icons.Default.Delete, contentDescription = "删除", tint = c.danger, modifier = Modifier.size(18.dp)) }
-                        }
-                    }
-                    HorizontalDivider(color = c.border)
-                    OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("关键词别名") }, singleLine = true)
-                    OutlinedTextField(value = newVal, onValueChange = { newVal = it }, label = { Text("实际匹配内容") }, singleLine = true)
-                    Button(onClick = {
-                        if (newName.isNotBlank() && newVal.isNotBlank()) {
-                            ConfigRepository.updateConfig { cfg -> cfg.copy(keywords = cfg.keywords + KeywordTag(name = newName.trim(), value = newVal.trim())) }
-                            newName = ""; newVal = ""
-                        }
-                    }, modifier = Modifier.fillMaxWidth()) { Text("+ 添加到词库") }
-                }
-            },
-            confirmButton = { TextButton(onClick = { showKeywordsDialog = false }) { Text("完成") } }
-        )
-    }
-
-    // ==================== CHANNEL EDIT (TEST-BEFORE-SAVE) ====================
-    editingChannel?.let { ch ->
-        var name by remember { mutableStateOf(ch.name) }
-        var type by remember { mutableStateOf(ch.type) }
-        val s = remember { mutableStateMapOf<String, String>().apply { putAll(ch.settings) } }
-        var testOk by remember { mutableStateOf(false) }
-        var testMsg by remember { mutableStateOf("请先点击「▶ 测试通道」验证连通后再保存") }
-        fun buildCandidate() = ch.copy(name = name.ifBlank { type.label }, type = type, settings = s.toMap())
-
-        AlertDialog(
-            onDismissRequest = { editingChannel = null },
-            containerColor = c.card,
-            title = { Text("配置转发通道", color = c.textPrimary, fontSize = 16.sp) },
-            text = {
-                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = name, onValueChange = { name = it; testOk = false }, label = { Text("通道名称") }, singleLine = true)
-                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ChannelType.entries.forEach { ct ->
-                            FilterChip(selected = type == ct, onClick = { type = ct; testOk = false }, label = { Text(ct.label, fontSize = 11.sp) })
-                        }
-                    }
-                    when (type) {
-                        ChannelType.BARK -> {
-                            OutlinedTextField(value = s["url"].orEmpty(), onValueChange = { s["url"] = it; testOk = false }, label = { Text("Bark URL (含 Key)") }, singleLine = true)
-                            OutlinedTextField(value = s["group"] ?: "彼信", onValueChange = { s["group"] = it }, label = { Text("分组") }, singleLine = true)
-                        }
-                        ChannelType.SMTP -> {
-                            OutlinedTextField(value = s["host"] ?: "smtp.163.com", onValueChange = { s["host"] = it; testOk = false }, label = { Text("SMTP 服务器") }, singleLine = true)
-                            OutlinedTextField(value = s["port"] ?: "465", onValueChange = { s["port"] = it; testOk = false }, label = { Text("端口") }, singleLine = true)
-                            OutlinedTextField(value = s["username"].orEmpty(), onValueChange = { s["username"] = it; testOk = false }, label = { Text("发件邮箱") }, singleLine = true)
-                            OutlinedTextField(value = s["password"].orEmpty(), onValueChange = { s["password"] = it; testOk = false }, label = { Text("授权码") }, singleLine = true)
-                            OutlinedTextField(
-                                value = s["to"].orEmpty(),
-                                onValueChange = { s["to"] = it; testOk = false },
-                                label = { Text("收件人邮箱 (不限人数，逗号/分号/换行分隔)") },
-                                singleLine = false,
-                                minLines = 2,
-                                maxLines = 5
-                            )
-                            OutlinedTextField(value = s["subject"] ?: "彼信通知 - {{line1}}", onValueChange = { s["subject"] = it }, label = { Text("动态主题模板") }, singleLine = true)
-                        }
-                        ChannelType.DINGTALK, ChannelType.FEISHU -> {
-                            OutlinedTextField(value = s["webhook"].orEmpty(), onValueChange = { s["webhook"] = it; testOk = false }, label = { Text("Webhook URL") }, singleLine = true)
-                            OutlinedTextField(value = s["secret"].orEmpty(), onValueChange = { s["secret"] = it; testOk = false }, label = { Text("加签 Secret (可选)") }, singleLine = true)
-                        }
-                        ChannelType.WECOM_BOT -> OutlinedTextField(value = s["webhook"].orEmpty(), onValueChange = { s["webhook"] = it; testOk = false }, label = { Text("企微 Webhook URL") }, singleLine = true)
-                        ChannelType.TELEGRAM -> {
-                            OutlinedTextField(value = s["token"].orEmpty(), onValueChange = { s["token"] = it; testOk = false }, label = { Text("Bot Token") }, singleLine = true)
-                            OutlinedTextField(value = s["chatId"].orEmpty(), onValueChange = { s["chatId"] = it; testOk = false }, label = { Text("Chat ID") }, singleLine = true)
-                        }
-                        ChannelType.PUSHPLUS -> OutlinedTextField(value = s["token"].orEmpty(), onValueChange = { s["token"] = it; testOk = false }, label = { Text("PushPlus Token") }, singleLine = true)
-                        ChannelType.SERVERCHAN -> OutlinedTextField(value = s["sendKey"].orEmpty(), onValueChange = { s["sendKey"] = it; testOk = false }, label = { Text("Server酱 SendKey") }, singleLine = true)
-                        ChannelType.WEBHOOK -> OutlinedTextField(value = s["url"].orEmpty(), onValueChange = { s["url"] = it; testOk = false }, label = { Text("HTTP POST URL") }, singleLine = true)
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (testOk) c.green.copy(alpha = 0.12f) else c.bg,
-                        border = BorderStroke(1.dp, if (testOk) c.green else if (testMsg.startsWith("×")) c.danger else c.border)
-                    ) {
-                        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(testMsg, fontSize = 11.sp, color = if (testOk) c.green else if (testMsg.startsWith("×")) c.danger else c.textSecondary)
-                            OutlinedButton(onClick = {
-                                testMsg = "正在发送测试消息..."
-                                scope.launch {
-                                    val tel = DeviceTelemetry.capture(ctx)
-                                    val res = ChannelSender.send(buildCandidate(), "彼信通道测试", "通道连通正常！\n${tel.formatSummary(true, true)}")
-                                    testOk = res.isSuccess
-                                    testMsg = if (res.isSuccess) "✓ 测试通过，可以保存" else "× 失败: ${res.exceptionOrNull()?.message}"
-                                }
-                            }, modifier = Modifier.fillMaxWidth()) { Text("▶ 测试通道连通性") }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("切换语言后将同步更新桌面图标名称（中文显示「彼信」，英文显示「AfarMessage」），桌面刷新约需 2–5 秒。", fontSize = 12.sp, color = c.textSecondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("ZH" to "简体中文 (彼信)", "EN" to "English (AfarMessage)", "SYSTEM" to "跟随系统").forEach { (code, lbl) ->
+                            FilterChip(selected = picked == code, onClick = { picked = code }, label = { Text(lbl, fontSize = 11.sp) })
                         }
                     }
                 }
             },
             confirmButton = {
-                TextButton(enabled = testOk, onClick = {
-                    val saved = buildCandidate()
-                    ConfigRepository.updateConfig { cfg ->
-                        val exists = cfg.channels.any { it.id == saved.id }
-                        cfg.copy(channels = if (exists) cfg.channels.map { if (it.id == saved.id) saved else it } else cfg.channels + saved)
-                    }
-                    editingChannel = null
-                }) { Text(if (testOk) "✓ 保存" else "测试通过后保存", color = if (testOk) c.green else c.textMuted) }
-            },
-            dismissButton = {
-                val callers = ConfigRepository.getFlowsUsingChannel(ch)
                 TextButton(onClick = {
-                    if (callers.isNotEmpty()) {
-                        Toast.makeText(ctx, "无法删除：当前正被 ${callers.joinToString()} 调用，仅允许修改！", Toast.LENGTH_LONG).show()
-                    } else {
-                        editingChannel = null
-                        pendingDeleteChannel = ch
+                    LocaleHelper.saveLanguage(ctx, picked)
+                    ConfigRepository.updateConfig { it.copy(appLanguage = picked) }
+                    val useEn = when (picked) {
+                        "EN" -> true
+                        "ZH" -> false
+                        else -> !java.util.Locale.getDefault().language.startsWith("zh", ignoreCase = true)
                     }
-                }) { Text(if (callers.isNotEmpty()) "被调用中" else "删除", color = if (callers.isNotEmpty()) c.textMuted else c.danger) }
-            }
-        )
-    }
-
-    // ==================== JS TASK EDIT ====================
-    editingJsTask?.let { task ->
-        var name by remember { mutableStateOf(task.name) }
-        var hour by remember { mutableStateOf(task.hour.toString()) }
-        var minute by remember { mutableStateOf(task.minute.toString()) }
-        var jitter by remember { mutableStateOf(task.jitterMinutes.toString()) }
-        var script by remember { mutableStateOf(task.script) }
-        AlertDialog(
-            onDismissRequest = { editingJsTask = null },
-            containerColor = c.card,
-            title = { Text("编辑定时 JS 脚本", color = c.textPrimary, fontSize = 16.sp) },
-            text = {
-                Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("脚本名称") }, singleLine = true)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedTextField(value = hour, onValueChange = { hour = it }, label = { Text("时") }, modifier = Modifier.weight(1f), singleLine = true)
-                        OutlinedTextField(value = minute, onValueChange = { minute = it }, label = { Text("分") }, modifier = Modifier.weight(1f), singleLine = true)
-                        OutlinedTextField(value = jitter, onValueChange = { jitter = it }, label = { Text("随机±分") }, modifier = Modifier.weight(1f), singleLine = true)
-                    }
-                    OutlinedTextField(value = script, onValueChange = { script = it }, label = { Text("Rhino JS 代码") }, modifier = Modifier.fillMaxWidth().height(180.dp), textStyle = LocalTextStyle.current.copy(fontFamily = FontFamily.Monospace, fontSize = 12.sp))
-                }
+                    LocaleHelper.applyLauncherAlias(ctx, useEn)
+                    showLangDialog = false
+                    Toast.makeText(ctx, "✓ 已切换语言，桌面图标名称将在数秒内同步刷新", Toast.LENGTH_LONG).show()
+                    (ctx as? android.app.Activity)?.recreate()
+                }) { Text("确认切换", color = c.green) }
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    val saved = task.copy(name = name.ifBlank { "定时脚本" }, hour = hour.toIntOrNull()?.coerceIn(0, 23) ?: 8, minute = minute.toIntOrNull()?.coerceIn(0, 59) ?: 0, jitterMinutes = jitter.toIntOrNull()?.coerceIn(0, 60) ?: 5, script = script)
-                    ConfigRepository.updateConfig { cfg ->
-                        val exists = cfg.jsTasks.any { it.id == saved.id }
-                        cfg.copy(jsTasks = if (exists) cfg.jsTasks.map { if (it.id == saved.id) saved else it } else cfg.jsTasks + saved)
-                    }
-                    TaskScheduler.rescheduleAll(ctx)
-                    editingJsTask = null
-                }) { Text("保存") }
-            },
-            dismissButton = { TextButton(onClick = { editingJsTask = null }) { Text("取消") } }
+            dismissButton = { TextButton(onClick = { showLangDialog = false }) { Text("取消") } }
         )
     }
 
@@ -1428,6 +1317,9 @@ fun MainScreen(
             dismissButton = { TextButton(onClick = { showUpdateDialog = false }) { Text("关闭") } }
         )
     }
+            } // end AppRoute.Home
+        } // end when (route)
+    } // end BookPageRouter
 }
 
 @Composable

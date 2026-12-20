@@ -16,6 +16,7 @@ enum class SourceType(val label: String) {
     APP_FULLTEXT("长消息全文抓取"),
     SMS("短信"),
     CALL("来电"),
+    SCREEN_WATCH("盯屏监控"),
     SCHEDULE("定时触发")
 }
 
@@ -31,6 +32,7 @@ enum class NodeType(val label: String, val category: String, val dslName: String
     FILTER_TAGS("关键词过滤", "过滤", "filter.tags"),
     FILTER_LOGIC("复合条件 (AND/OR)", "过滤", "filter.logic"),
     FILTER_REGEX("正则过滤", "过滤", "filter.regex"),
+    FILTER_TIME_WINDOW("时间段匹配", "过滤", "filter.time"),
     FILTER_DEDUP("字段去重", "过滤", "filter.dedup"),
     TEXT_TRUNCATE("内容截断", "加工", "text.truncate"),
     TEXT_SPLIT_JOIN("换行与追加", "加工", "text.split_join"),
@@ -41,6 +43,7 @@ enum class NodeType(val label: String, val category: String, val dslName: String
     STAT_COUNT("触发计数", "统计", "stat.count"),
     FORMAT_TEMPLATE("模板组装", "排版", "format.template"),
     JS_PROCESS("JS 脚本加工", "脚本", "js.run"),
+    ACTION_DELAY("延迟执行", "动作", "action.delay"),
     ACTION_WOL("局域网唤醒 (WoL)", "动作", "action.wol"),
     ACTION_DISCARD("丢弃 / 静默记日志", "动作", "action.discard"),
     OUTPUT_CHANNEL("渠道输出", "输出", "out.send")
@@ -55,8 +58,19 @@ enum class ChannelType(val label: String) {
     TELEGRAM("Telegram Bot"),
     PUSHPLUS("PushPlus"),
     SERVERCHAN("Server酱"),
+    NTFY("ntfy"),
+    GOTIFY("Gotify"),
     WEBHOOK("自定义 HTTP")
 }
+
+data class ProxyConfig(
+    val enabled: Boolean = false,
+    val type: String = "HTTP", // HTTP or SOCKS5
+    val host: String = "",
+    val port: Int = 7890,
+    val username: String = "",
+    val password: String = ""
+)
 
 data class KeywordTag(
     val id: String = UUID.randomUUID().toString().take(8),
@@ -73,24 +87,53 @@ data class FlowNode(
     val params: Map<String, String> = emptyMap()
 )
 
+data class ScreenWatchConfig(
+    val fullScreen: Boolean = true,
+    val leftRatio: Float = 0f,
+    val topRatio: Float = 0f,
+    val rightRatio: Float = 1f,
+    val bottomRatio: Float = 1f,
+    val watchText: Boolean = true,
+    val watchColor: Boolean = false,
+    val watchPosition: Boolean = false,
+    val watchPixelDiff: Boolean = true,
+    val pixelDiffThreshold: Float = 5.0f,
+    val matchRegex: String = "",
+    val intervalSeconds: Int = 5,
+    val foregroundOnly: Boolean = false
+)
+
+data class DndWindow(
+    val id: String = UUID.randomUUID().toString().take(8),
+    val startTime: String = "23:00",
+    val endTime: String = "07:00",
+    val days: List<Int> = listOf(1, 2, 3, 4, 5, 6, 7),
+    val mode: String = "SILENT" // QUEUE, SILENT, LOG_ONLY
+)
+
 data class FlowPipeline(
     val id: String = UUID.randomUUID().toString().take(8),
     val ruleOrder: Int = 10,
     val continueOnMatch: Boolean = false,
-    val whisperSignatureApplied: Boolean = false, // First-save-only "来自彼信的悄悄话"
+    val whisperSignatureApplied: Boolean = false,
+    val verifiedOnce: Boolean = false,
+    val urgentBypassDnd: Boolean = false,
     val name: String,
     val enabled: Boolean = true,
     val locked: Boolean = false,
     val sourceType: SourceType = SourceType.APP_NOTIFICATION,
-    val extraSourceTypes: List<SourceType>? = emptyList(), // Multi-source OR (nullable for Gson legacy JSON)
-    val conditionLogic: String? = "ALL", // "ALL" (与) or "ANY" (或)
-    val simFilter: String? = "", // "" (全部), "SIM1" (卡1), "SIM2" (卡2)
-    val callEventTypes: List<CallEventType>? = emptyList(), // empty = 全部电话事件
+    val extraSourceTypes: List<SourceType>? = emptyList(),
+    val conditionLogic: String? = "ALL",
+    val simFilter: String? = "",
+    val callEventTypes: List<CallEventType>? = emptyList(),
+    val screenWatch: ScreenWatchConfig? = null,
     val targetPackages: List<String> = emptyList(),
     val fullTextNodeId: String = "com.tencent.wework:id/iud",
+    val fullTextReturnMode: String? = "SMART",
     val preFilterKeyword: String = "",
     val nodes: List<FlowNode> = emptyList(),
     val todayCount: Int = 0,
+    val lastCountDate: String? = "",
     val lastTriggeredAt: Long = 0L
 ) {
     fun allSourceTypes(): Set<SourceType> =
@@ -98,6 +141,8 @@ data class FlowPipeline(
     fun safeConditionLogic(): String = conditionLogic?.ifBlank { "ALL" } ?: "ALL"
     fun safeSimFilter(): String = simFilter.orEmpty()
     fun safeCallEventTypes(): List<CallEventType> = callEventTypes ?: emptyList()
+    fun safeReturnMode(): String = fullTextReturnMode?.ifBlank { "SMART" } ?: "SMART"
+    fun isScreenWatchCard(): Boolean = sourceType == SourceType.SCREEN_WATCH
 }
 
 data class ChannelConfig(
@@ -106,8 +151,12 @@ data class ChannelConfig(
     val type: ChannelType,
     val enabled: Boolean = true,
     val locked: Boolean = false,
+    val proxyMode: String? = "GLOBAL", // GLOBAL, DIRECT, CUSTOM
+    val customProxy: ProxyConfig? = null,
     val settings: Map<String, String> = emptyMap()
-)
+) {
+    fun safeProxyMode(): String = proxyMode?.ifBlank { "GLOBAL" } ?: "GLOBAL"
+}
 
 data class JsTask(
     val id: String = UUID.randomUUID().toString().take(8),
@@ -130,7 +179,9 @@ data class LogEntry(
     val title: String,
     val detail: String,
     val success: Boolean = true,
-    val rawMessage: String = ""
+    val rawMessage: String = "",
+    val errorCode: String = "",
+    val traceJson: String = ""
 )
 
 data class WatchdogConfig(
@@ -204,6 +255,8 @@ data class AppConfig(
     val performanceMode: Boolean = false,
     val hideFromRecents: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.DARK,
+    val appLanguage: String? = "SYSTEM", // SYSTEM, ZH, EN
+    val globalProxy: ProxyConfig? = ProxyConfig(),
     val cardLayoutMode: CardLayoutMode = CardLayoutMode.WIDE,
     val lanWebEnabled: Boolean = false,
     val lanWebPort: Int = 8899,
@@ -213,6 +266,9 @@ data class AppConfig(
     val jsTasks: List<JsTask> = emptyList(),
     val wolDevices: List<WolDevice> = emptyList(),
     val screenWatches: List<ScreenWatchRule> = emptyList(),
+    val dndEnabled: Boolean = false,
+    val dndWindows: List<DndWindow>? = emptyList(),
+    val lastReportDates: Map<String, String>? = emptyMap(),
     val channelSendCounts: Map<String, Int> = emptyMap(),
     val reportConfig: ReportConfig = ReportConfig(),
     val trashFlows: List<FlowPipeline> = emptyList(),
@@ -252,5 +308,6 @@ data class IncomingMessage(
     val simSlot: String = "",
     val simSlotIndex: Int = -1, // 0 = 卡1, 1 = 卡2, -1 = 未知
     val callEventType: CallEventType? = null,
+    val extraVars: Map<String, String> = emptyMap(),
     val timestamp: Long = System.currentTimeMillis()
 )

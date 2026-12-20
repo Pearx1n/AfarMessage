@@ -19,6 +19,10 @@ import com.afarmessage.app.web.LanWebServer
 
 class MainActivity : ComponentActivity() {
 
+    override fun attachBaseContext(newBase: android.content.Context) {
+        super.attachBaseContext(com.afarmessage.app.service.LocaleHelper.wrapContext(newBase))
+    }
+
     private var pendingCardExportPayload: String = ""
 
     // Global config export (.afarm)
@@ -79,6 +83,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Diagnostic log export (.log)
+    private val exportDiagLogLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri == null) return@registerForActivityResult
+        runCatching {
+            val payload = com.afarmessage.app.service.AppLogger.buildExportPayload(this)
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(payload.toByteArray(Charsets.UTF_8))
+            }
+            Toast.makeText(this, "✓ 脱敏运行日志已导出 (.log)", Toast.LENGTH_SHORT).show()
+        }.onFailure {
+            Toast.makeText(this, "导出日志失败: ${it.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private val runtimePermLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         Toast.makeText(this, "权限请求已处理", Toast.LENGTH_SHORT).show()
     }
@@ -110,11 +128,13 @@ class MainActivity : ComponentActivity() {
                         exportCardLauncher.launch("$safe.afarc")
                     },
                     onRequestImportCard = { importCardLauncher.launch(arrayOf("*/*")) },
+                    onRequestExportDiagLog = { exportDiagLogLauncher.launch("AfarMessage-diag.log") },
                     onRequestRuntimePerms = {
                         val perms = mutableListOf(
                             Manifest.permission.RECEIVE_SMS,
                             Manifest.permission.READ_SMS,
-                            Manifest.permission.READ_PHONE_STATE
+                            Manifest.permission.READ_PHONE_STATE,
+                            Manifest.permission.READ_CALL_LOG
                         )
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             perms.add(Manifest.permission.POST_NOTIFICATIONS)

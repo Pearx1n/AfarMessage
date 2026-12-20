@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">彼信</string>
+    <string name="app_name_zh">彼信</string>
+    <string name="app_name_en">AfarMessage</string>
+    <string name="notification_listener_label">彼信通知监听服务</string>
+    <string name="accessibility_service_label">彼信全文抓取与盯屏引擎</string>
+    <string name="accessibility_service_desc">用于读取长通知完整正文、区域盯屏监控与本地定时自动化脚本，所有数据仅在本机处理。</string>
+</resources>

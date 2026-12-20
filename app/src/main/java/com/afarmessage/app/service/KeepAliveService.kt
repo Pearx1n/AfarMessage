@@ -32,6 +32,18 @@ class KeepAliveService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var lastLowBatteryAlertLevel = 100
     private var lastPermWarnHash = ""
+    private var permHasAlerted = false
+    private var lastPermRecoverAt = 0L
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+
+    private data class WatchBaseline(
+        var initialized: Boolean = false,
+        var lastCheckAt: Long = 0L,
+        var lastText: String = "",
+        var lastColor: String = "",
+        var lastPos: String = ""
+    )
+    private val watchBaselines = java.util.concurrent.ConcurrentHashMap<String, WatchBaseline>()
 
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -59,99 +71,184 @@ class KeepAliveService : Service() {
         createNotificationChannel()
         startForeground(NOTIF_ID, buildNotification("守护运行中 · 正在监听消息与定时任务"))
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        registerNetworkRetryCallback()
 
         scope.launch {
+            // Startup grace period (15s) so NotificationListener / AccessibilityService finish rebinding after install/restart
+            delay(15_000L)
             while (isActive) {
                 RuntimeMetrics.sample(this@KeepAliveService)
                 runPermissionAudit()
                 runHeartbeatPing()
+                runCatching { ConfigRepository.processDueRetries(forceAll = false) }
                 val intervalMin = ConfigRepository.config.value.watchdog.heartbeatIntervalMinutes.coerceIn(5, 180)
                 delay(intervalMin * 60_000L)
             }
         }
 
-        // Dedicated fast loop for 「123木头人」 screen watch (checks every 5 seconds!)
+        // Fast 30s retry queue + DND flush + scheduled report checker
+        scope.launch {
+            delay(20_000L)
+            while (isActive) {
+                runCatching { ConfigRepository.processDueRetries(forceAll = false) }
+                runCatching { com.afarmessage.app.engine.DagExecutor.flushDndQueueIfEnded() }
+                runCatching { checkScheduledReports() }
+                delay(30_000L)
+            }
+        }
+
+        // Dedicated fast loop for unified 「盯屏监控」 cards (in-memory baseline, zero disk spam!)
         scope.launch {
             while (isActive) {
-                val hasActive = ConfigRepository.config.value.screenWatches.any { it.enabled }
+                val hasActive = ConfigRepository.config.value.flows.any {
+                    it.enabled && com.afarmessage.app.model.SourceType.SCREEN_WATCH in it.allSourceTypes()
+                }
                 if (hasActive) {
                     runCatching { runScreenWatchCycle() }
                 }
-                delay(5_000L)
+                delay(2_000L)
             }
         }
     }
 
+    private suspend fun checkScheduledReports() {
+        val cfg = ConfigRepository.config.value
+        val rc = cfg.reportConfig
+        if (!rc.dailyEnabled && !rc.weeklyEnabled && !rc.monthlyEnabled) return
+        val cal = java.util.Calendar.getInstance()
+        if (cal.get(java.util.Calendar.HOUR_OF_DAY) < 8) return
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault()).format(cal.time)
+        val weekKey = "${cal.get(java.util.Calendar.YEAR)}-W${cal.get(java.util.Calendar.WEEK_OF_YEAR)}"
+        val monthKey = java.text.SimpleDateFormat("yyyy-MM", java.util.Locale.getDefault()).format(cal.time)
+        val sent = cfg.lastReportDates ?: emptyMap()
+
+        suspend fun deliver(periodName: String, keyName: String, keyVal: String) {
+            val txt = RuntimeMetrics.buildReportText(this, periodName)
+            val ch = cfg.channels.firstOrNull { it.id == rc.channelId } ?: cfg.channels.firstOrNull { it.enabled }
+            if (rc.deliveryMode != "LOCAL" && ch != null) {
+                ChannelSender.send(ch, "彼信${periodName}运行报告", txt)
+            }
+            ConfigRepository.addLog(LogEntry(category = "SYSTEM", title = "彼信${periodName}运行报告", detail = txt, success = true))
+            ConfigRepository.updateConfig { it.copy(lastReportDates = (it.lastReportDates ?: emptyMap()) + (keyName to keyVal)) }
+        }
+
+        if (rc.dailyEnabled && sent["daily"] != today) deliver("每日", "daily", today)
+        if (rc.weeklyEnabled && cal.get(java.util.Calendar.DAY_OF_WEEK) == java.util.Calendar.MONDAY && sent["weekly"] != weekKey) deliver("每周", "weekly", weekKey)
+        if (rc.monthlyEnabled && cal.get(java.util.Calendar.DAY_OF_MONTH) == 1 && sent["monthly"] != monthKey) deliver("每月", "monthly", monthKey)
+    }
+
     private suspend fun runScreenWatchCycle() {
         val a11y = AfarAccessibilityService.instance ?: return
-        val cfg = ConfigRepository.config.value
-        val activeRules = cfg.screenWatches.filter { it.enabled }
-        if (activeRules.isEmpty()) return
+        val fgPkg = a11y.currentForegroundPackage()
+        if (fgPkg == packageName) return // Never trigger on AfarMessage itself!
 
-        for (rule in activeRules) {
-            val l = if (rule.fullScreen) 0f else rule.leftRatio
-            val t = if (rule.fullScreen) 0f else rule.topRatio
-            val r = if (rule.fullScreen) 1f else rule.rightRatio
-            val b = if (rule.fullScreen) 1f else rule.bottomRatio
+        val cfg = ConfigRepository.config.value
+        val activeFlows = cfg.flows.filter {
+            it.enabled && com.afarmessage.app.model.SourceType.SCREEN_WATCH in it.allSourceTypes()
+        }
+        if (activeFlows.isEmpty()) return
+        val now = System.currentTimeMillis()
+
+        for (flow in activeFlows) {
+            val sw = flow.screenWatch ?: com.afarmessage.app.model.ScreenWatchConfig()
+            val base = watchBaselines.getOrPut(flow.id) { WatchBaseline() }
+            val intervalMs = sw.intervalSeconds.coerceAtLeast(2) * 1000L
+            if (now - base.lastCheckAt < intervalMs) continue
+            if (sw.foregroundOnly && flow.targetPackages.isNotEmpty() && fgPkg !in flow.targetPackages) continue
+            base.lastCheckAt = now
+
+            val l = if (sw.fullScreen) 0f else sw.leftRatio
+            val t = if (sw.fullScreen) 0f else sw.topRatio
+            val r = if (sw.fullScreen) 1f else sw.rightRatio
+            val b = if (sw.fullScreen) 1f else sw.bottomRatio
 
             val changes = mutableListOf<String>()
-            var nextVal = rule.lastValue
-            var nextPos = rule.lastPosition
-            var nextColor = rule.lastColorHex
+            var nextText = base.lastText
+            var nextPos = base.lastPos
+            var nextColor = base.lastColor
+            var diffPct = 0f
 
-            if (rule.watchText || rule.watchPosition) {
+            if (sw.watchText || sw.watchPosition) {
                 val regionNodes = a11y.readRegionNodes(l, t, r, b)
                 val combined = regionNodes.joinToString("\n") { it.first }
-                if (rule.watchText && combined.isNotBlank()) {
-                    val extracted = if (rule.matchRegex.isNotBlank()) {
-                        runCatching { Regex(rule.matchRegex).find(combined)?.value.orEmpty() }.getOrDefault("")
-                    } else combined.take(80)
-                    if (extracted.isNotBlank() && extracted != rule.lastValue) {
-                        if (rule.lastValue.isNotBlank()) changes.add("数值/文本：${rule.lastValue} → $extracted")
-                        nextVal = extracted
+                if (sw.watchText && combined.isNotBlank()) {
+                    val extracted = if (sw.matchRegex.isNotBlank()) {
+                        runCatching { Regex(sw.matchRegex).find(combined)?.value.orEmpty() }.getOrDefault("")
+                    } else combined.take(100)
+                    if (extracted.isNotBlank() && extracted != base.lastText) {
+                        if (base.initialized && base.lastText.isNotBlank()) changes.add("文本：${base.lastText} → $extracted")
+                        nextText = extracted
                     }
                 }
-                if (rule.watchPosition && regionNodes.isNotEmpty()) {
-                    val targetNode = if (rule.matchRegex.isNotBlank()) {
-                        regionNodes.firstOrNull { runCatching { Regex(rule.matchRegex).containsMatchIn(it.first) }.getOrDefault(false) }
+                if (sw.watchPosition && regionNodes.isNotEmpty()) {
+                    val targetNode = if (sw.matchRegex.isNotBlank()) {
+                        regionNodes.firstOrNull { runCatching { Regex(sw.matchRegex).containsMatchIn(it.first) }.getOrDefault(false) }
                     } else regionNodes.first()
                     val pos = targetNode?.second.orEmpty()
-                    if (pos.isNotBlank() && pos != rule.lastPosition) {
-                        if (rule.lastPosition.isNotBlank()) changes.add("位置坐标：(${rule.lastPosition}) → ($pos)")
+                    if (pos.isNotBlank() && pos != base.lastPos) {
+                        if (base.initialized && base.lastPos.isNotBlank()) changes.add("位置：(${base.lastPos}) → ($pos)")
                         nextPos = pos
                     }
                 }
             }
 
-            var nextDiff = rule.lastDiffPercent
-            if (rule.watchColor || rule.watchPixelDiff) {
-                val (hex, diffPct) = a11y.sampleRegionVisual(rule.id, l, t, r, b)
-                nextDiff = diffPct
-                if (rule.watchColor && hex.isNotBlank() && hex != rule.lastColorHex) {
-                    if (rule.lastColorHex.isNotBlank()) changes.add("区域颜色：${rule.lastColorHex} → $hex")
+            if ((sw.watchColor || sw.watchPixelDiff) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val (hex, pct) = a11y.sampleRegionVisual(flow.id, l, t, r, b)
+                diffPct = pct
+                if (sw.watchColor && hex.isNotBlank() && hex != base.lastColor) {
+                    if (base.initialized && base.lastColor.isNotBlank()) changes.add("颜色：${base.lastColor} → $hex")
                     nextColor = hex
                 }
-                if (rule.watchPixelDiff && diffPct >= rule.pixelDiffThreshold) {
-                    changes.add("画面像素变化：${"%.1f".format(diffPct)}% (阈值 ${rule.pixelDiffThreshold}%)")
+                if (sw.watchPixelDiff && base.initialized && pct >= sw.pixelDiffThreshold) {
+                    changes.add("画面像素变化：${"%.1f".format(pct)}% (阈值 ${sw.pixelDiffThreshold}%)")
                 }
             }
 
-            if (nextVal != rule.lastValue || nextPos != rule.lastPosition || nextColor != rule.lastColorHex || nextDiff != rule.lastDiffPercent) {
-                ConfigRepository.updateConfig { c ->
-                    c.copy(screenWatches = c.screenWatches.map {
-                        if (it.id == rule.id) it.copy(lastValue = nextVal, lastPosition = nextPos, lastColorHex = nextColor, lastDiffPercent = nextDiff) else it
-                    })
-                }
+            val oldText = base.lastText
+            base.lastText = nextText
+            base.lastPos = nextPos
+            base.lastColor = nextColor
+            if (!base.initialized) {
+                base.initialized = true
+                continue // First frame establishes baseline without false alert!
             }
 
             if (changes.isNotEmpty()) {
                 val detail = changes.joinToString("\n")
-                val ch = cfg.channels.firstOrNull { it.id == rule.channelId } ?: cfg.channels.firstOrNull { it.enabled }
-                if (ch != null) {
-                    ChannelSender.send(ch, "彼信盯屏变化 · ${rule.name}", "$detail\n\n—— 来自彼信的悄悄话")
-                }
-                ConfigRepository.addLog(LogEntry(category = "APP", title = "盯屏变化 · ${rule.name}", detail = detail, success = true))
+                val msg = com.afarmessage.app.model.IncomingMessage(
+                    sourceType = com.afarmessage.app.model.SourceType.SCREEN_WATCH,
+                    packageName = fgPkg,
+                    appName = "盯屏监控",
+                    sender = flow.name,
+                    title = "盯屏变化 · ${flow.name}",
+                    body = detail,
+                    extraVars = mapOf(
+                        "watch_changes" to detail,
+                        "watch_text" to nextText,
+                        "watch_old_text" to oldText,
+                        "watch_color" to nextColor,
+                        "watch_diff" to "${"%.1f".format(diffPct)}%",
+                        "watch_pos" to nextPos
+                    )
+                )
+                com.afarmessage.app.engine.DagExecutor.dispatchSingleFlow(flow, msg)
             }
+        }
+    }
+
+    private fun registerNetworkRetryCallback() {
+        runCatching {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    scope.launch {
+                        delay(1500L)
+                        ConfigRepository.processDueRetries(forceAll = true)
+                    }
+                }
+            }
+            networkCallback = cb
+            cm.registerDefaultNetworkCallback(cb)
         }
     }
 
@@ -163,10 +260,20 @@ class KeepAliveService : Service() {
         val hash = broken.joinToString(",") { it.key }
         if (broken.isNotEmpty() && hash != lastPermWarnHash) {
             lastPermWarnHash = hash
+            permHasAlerted = true
+            val code = com.afarmessage.app.model.ErrorCodes.E1003_PERM_REVOKED
             val detail = broken.joinToString("\n") { "• ${it.title}: ${it.statusText}" }
-            sendWatchdogAlert("彼信权限异常提醒", "检测到关键权限被系统撤回或服务假死：\n$detail")
+            sendWatchdogAlert("彼信权限异常提醒 [$code]", "检测到关键权限被系统撤回或服务假死：\n$detail", code)
         } else if (broken.isEmpty()) {
             lastPermWarnHash = ""
+            if (permHasAlerted) {
+                permHasAlerted = false
+                val now = System.currentTimeMillis()
+                if (now - lastPermRecoverAt >= 180_000L) {
+                    lastPermRecoverAt = now
+                    sendWatchdogRecovery("彼信守护已恢复", "所有核心权限与监听服务已恢复正常，守护运行中。")
+                }
+            }
         }
     }
 
@@ -177,12 +284,21 @@ class KeepAliveService : Service() {
             val req = Request.Builder().url(wd.heartbeatUrl.trim()).get().build()
             ChannelSender.httpClient.newCall(req).execute().close()
         }.onFailure {
-            ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = "心跳上报失败", detail = it.message.orEmpty(), success = false))
+            ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = "心跳上报失败", detail = it.message.orEmpty(), success = false, errorCode = com.afarmessage.app.model.ErrorCodes.E5001_CHANNEL_NETWORK))
         }
     }
 
-    private fun sendWatchdogAlert(title: String, body: String) {
-        ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = title, detail = body, success = false))
+    private fun sendWatchdogAlert(title: String, body: String, errorCode: String = "") {
+        ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = title, detail = body, success = false, errorCode = errorCode))
+        val cfg = ConfigRepository.config.value
+        val ch = cfg.channels.firstOrNull { it.id == cfg.watchdog.alertChannelId }
+            ?: cfg.channels.firstOrNull { it.enabled }
+            ?: return
+        scope.launch { ChannelSender.send(ch, title, body) }
+    }
+
+    private fun sendWatchdogRecovery(title: String, body: String) {
+        ConfigRepository.addLog(LogEntry(category = "WATCHDOG", title = title, detail = body, success = true))
         val cfg = ConfigRepository.config.value
         val ch = cfg.channels.firstOrNull { it.id == cfg.watchdog.alertChannelId }
             ?: cfg.channels.firstOrNull { it.enabled }
@@ -193,7 +309,8 @@ class KeepAliveService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         val wd = ConfigRepository.config.value.watchdog
         if (wd.serviceDisconnectAlert) {
-            sendWatchdogAlert("彼信后台任务被清理", "检测到应用从最近任务被移除，请将「彼信」锁定在后台并关闭省电限制。")
+            val code = com.afarmessage.app.model.ErrorCodes.E1004_TASK_REMOVED
+            sendWatchdogAlert("彼信后台任务被清理 [$code]", "检测到应用从最近任务被移除，请将「彼信」锁定在后台并关闭省电限制。", code)
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -201,6 +318,9 @@ class KeepAliveService : Service() {
     override fun onDestroy() {
         isRunning = false
         runCatching { unregisterReceiver(batteryReceiver) }
+        networkCallback?.let { cb ->
+            runCatching { (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager).unregisterNetworkCallback(cb) }
+        }
         scope.cancel()
         super.onDestroy()
     }

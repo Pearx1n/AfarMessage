@@ -114,6 +114,8 @@ object SimSlotResolver {
     }
 }
 
+private val appDispatchScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+
 class SmsReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
@@ -123,23 +125,18 @@ class SmsReceiver : BroadcastReceiver() {
         val body = messages.joinToString("") { it.messageBody.orEmpty() }
         val sim = SimSlotResolver.resolveFromIntent(context, intent)
 
-        val pending = goAsync()
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                DagExecutor.dispatchIncoming(
-                    IncomingMessage(
-                        sourceType = SourceType.SMS,
-                        appName = "短信",
-                        sender = sender,
-                        title = "短信[${sim.label}] · $sender",
-                        body = body,
-                        simSlot = sim.label,
-                        simSlotIndex = sim.slotIndex
-                    )
+        appDispatchScope.launch {
+            DagExecutor.dispatchIncoming(
+                IncomingMessage(
+                    sourceType = SourceType.SMS,
+                    appName = "短信",
+                    sender = sender,
+                    title = "短信[${sim.label}] · $sender",
+                    body = body,
+                    simSlot = sim.label,
+                    simSlotIndex = sim.slotIndex
                 )
-            } finally {
-                pending.finish()
-            }
+            )
         }
     }
 }
@@ -319,7 +316,13 @@ class AlarmReceiver : BroadcastReceiver() {
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        KeepAliveService.start(context)
-        TaskScheduler.rescheduleAll(context)
+        val act = intent.action ?: return
+        if (act != Intent.ACTION_BOOT_COMPLETED && act != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        runCatching {
+            KeepAliveService.start(context)
+        }.onFailure {
+            AppLogger.error("BootReceiver", com.afarmessage.app.model.ErrorCodes.E1006_FGS_BOOT_DENIED, "FGS start on boot restricted", it)
+        }
+        runCatching { TaskScheduler.rescheduleAll(context) }
     }
 }

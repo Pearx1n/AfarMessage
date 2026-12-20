@@ -15,6 +15,96 @@ object DagExecutor {
     private val dedupCache = ConcurrentHashMap<String, Long>()
     // key = flowId:nodeId -> count
     private val statCounters = ConcurrentHashMap<String, Int>()
+    // DND queued digest messages: Triple(channelId, title, body)
+    private val dndBuffer = java.util.concurrent.CopyOnWriteArrayList<Triple<String, String, String>>()
+
+    fun activeDndWindow(cfg: AppConfig): DndWindow? {
+        if (!cfg.dndEnabled) return null
+        val windows = cfg.dndWindows ?: return null
+        return windows.firstOrNull { w -> isNowInTimeWindow(w.startTime, w.endTime, w.days) }
+    }
+
+    fun isNowInTimeWindow(startHHmm: String, endHHmm: String, days: List<Int>): Boolean {
+        val cal = java.util.Calendar.getInstance()
+        val dow = when (cal.get(java.util.Calendar.DAY_OF_WEEK)) {
+            java.util.Calendar.MONDAY -> 1
+            java.util.Calendar.TUESDAY -> 2
+            java.util.Calendar.WEDNESDAY -> 3
+            java.util.Calendar.THURSDAY -> 4
+            java.util.Calendar.FRIDAY -> 5
+            java.util.Calendar.SATURDAY -> 6
+            else -> 7
+        }
+        if (days.isNotEmpty() && dow !in days) return false
+        val nowMin = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60 + cal.get(java.util.Calendar.MINUTE)
+        fun parseMin(s: String): Int? {
+            val parts = s.trim().split(":")
+            if (parts.size != 2) return null
+            val h = parts[0].toIntOrNull() ?: return null
+            val m = parts[1].toIntOrNull() ?: return null
+            return (h.coerceIn(0, 23)) * 60 + (m.coerceIn(0, 59))
+        }
+        val startMin = parseMin(startHHmm) ?: return true
+        val endMin = parseMin(endHHmm) ?: return true
+        return if (startMin <= endMin) {
+            nowMin in startMin..endMin
+        } else {
+            // Midnight crossing (e.g. 22:00 - 07:00)
+            nowMin >= startMin || nowMin <= endMin
+        }
+    }
+
+    suspend fun flushDndQueueIfEnded() {
+        val cfg = ConfigRepository.config.value
+        if (activeDndWindow(cfg) != null || dndBuffer.isEmpty()) return
+        val items = dndBuffer.toList()
+        dndBuffer.clear()
+        val grouped = items.groupBy { it.first }
+        for ((chId, list) in grouped) {
+            val ch = cfg.channels.firstOrNull { it.id == chId && it.enabled } ?: continue
+            val digest = list.joinToString("\n────────\n") { "【${it.second}】\n${it.third.take(160)}" }
+            ChannelSender.send(ch, "彼信免打扰汇总 (${list.size} 条)", digest)
+        }
+    }
+
+    suspend fun dispatchSingleFlow(flow: FlowPipeline, message: IncomingMessage) {
+        val result = execute(flow, message, dryRun = false)
+        val logCat = when (message.sourceType) {
+            SourceType.SMS -> "SMS"
+            SourceType.CALL -> "CALL"
+            SourceType.SCREEN_WATCH -> "WATCH"
+            SourceType.SCHEDULE -> "SCRIPT"
+            else -> "APP"
+        }
+        val errTraces = result.traces.filter { it.status == "ERROR" }
+        val traceSummary = result.traces.joinToString("\n") { "[${it.status}] ${it.nodeLabel}: ${it.note}" }
+        if (result.passed && errTraces.isEmpty()) {
+            ConfigRepository.incrementFlowCount(flow.id)
+            ConfigRepository.addLog(
+                LogEntry(
+                    category = logCat,
+                    title = "#${flow.ruleOrder} ${flow.name} → ${result.sentChannels.joinToString(", ").ifBlank { "完成" }}",
+                    detail = "${result.finalTitle}\n${result.finalBody.take(180)}",
+                    success = true,
+                    rawMessage = message.body,
+                    traceJson = traceSummary
+                )
+            )
+        } else if (errTraces.isNotEmpty()) {
+            val code = if (errTraces.any { it.nodeType == NodeType.OUTPUT_CHANNEL }) ErrorCodes.E5001_CHANNEL_NETWORK else ErrorCodes.E4001_NODE_EXEC_ERROR
+            ConfigRepository.addLog(
+                LogEntry(
+                    category = logCat,
+                    title = "#${flow.ruleOrder} ${flow.name} 执行异常 [$code]",
+                    detail = errTraces.joinToString(" | ") { "${it.nodeLabel}: ${it.note}" },
+                    success = false,
+                    rawMessage = message.body,
+                    errorCode = code,
+                    traceJson = traceSummary
+                )
+            )
+        }
+    }
 
     suspend fun dispatchIncoming(message: IncomingMessage) {
         val cfg = ConfigRepository.config.value
@@ -41,25 +131,41 @@ object DagExecutor {
 
         for (flow in matchedFlows) {
             val result = execute(flow, message, dryRun = false)
-            if (result.passed) {
+            val logCat = when (message.sourceType) {
+                SourceType.SMS -> "SMS"
+                SourceType.CALL -> "CALL"
+                SourceType.SCHEDULE -> "SCRIPT"
+                else -> "APP"
+            }
+            val errTraces = result.traces.filter { it.status == "ERROR" }
+            val traceSummary = result.traces.joinToString("\n") { "[${it.status}] ${it.nodeLabel}: ${it.note}" }
+            if (result.passed && errTraces.isEmpty()) {
                 ConfigRepository.incrementFlowCount(flow.id)
-                val logCat = when (message.sourceType) {
-                    SourceType.SMS -> "SMS"
-                    SourceType.CALL -> "CALL"
-                    SourceType.SCHEDULE -> "SCRIPT"
-                    else -> "APP"
-                }
                 ConfigRepository.addLog(
                     LogEntry(
                         category = logCat,
                         title = "#${flow.ruleOrder} ${flow.name} → ${result.sentChannels.joinToString(", ").ifBlank { "完成" }}",
                         detail = "${result.finalTitle}\n${result.finalBody.take(180)}",
                         success = true,
-                        rawMessage = message.body
+                        rawMessage = message.body,
+                        traceJson = traceSummary
                     )
                 )
-                // Switch ACL stop-on-match unless continueOnMatch is explicitly enabled!
                 if (!flow.continueOnMatch) break
+            } else if (errTraces.isNotEmpty()) {
+                val isNetErr = errTraces.any { it.nodeType == NodeType.OUTPUT_CHANNEL }
+                val code = if (isNetErr) ErrorCodes.E5001_CHANNEL_NETWORK else ErrorCodes.E4001_NODE_EXEC_ERROR
+                ConfigRepository.addLog(
+                    LogEntry(
+                        category = logCat,
+                        title = "#${flow.ruleOrder} ${flow.name} 执行异常 [$code]",
+                        detail = errTraces.joinToString(" | ") { "${it.nodeLabel}: ${it.note}" },
+                        success = false,
+                        rawMessage = message.body,
+                        errorCode = code,
+                        traceJson = traceSummary
+                    )
+                )
             }
         }
     }
@@ -82,12 +188,13 @@ object DagExecutor {
             "device_info" to telemetry.formatSummary(includeBattery = true, includeSignal = true),
             "line1" to (message.body.lines().firstOrNull { it.isNotBlank() }?.trim().orEmpty().ifBlank { currentTitle })
         )
+        if (message.extraVars.isNotEmpty()) vars.putAll(message.extraVars)
         val sentChannels = mutableListOf<String>()
         var passed = true
 
         // Partition leading condition nodes (Section ②) so conditionLogic == "ANY" (或) works cleanly
         fun isConditionType(t: NodeType) = t in setOf(
-            NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT
+            NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_TIME_WINDOW, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT
         )
         val leadingCondCount = flow.nodes.takeWhile { isConditionType(it.type) }.size
         val condNodes = flow.nodes.take(leadingCondCount)
@@ -226,6 +333,21 @@ object DagExecutor {
                         true to false
                     }
                 }
+                NodeType.FILTER_TIME_WINDOW -> {
+                    val mode = (node.params["mode"] ?: "ALLOW").uppercase() // ALLOW or BLOCK
+                    val start = node.params["start"] ?: "08:00"
+                    val end = node.params["end"] ?: "22:00"
+                    val days = splitCsv(node.params["days"]).mapNotNull { it.toIntOrNull() }
+                    val inWin = isNowInTimeWindow(start, end, days)
+                    val ok = if (mode == "BLOCK") !inWin else inWin
+                    if (!ok) {
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "当前不在允许时段 ($mode $start-$end)"))
+                        false to false
+                    } else {
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "时段匹配通过 ($mode $start-$end)"))
+                        true to false
+                    }
+                }
                 NodeType.FILTER_DEDUP -> {
                     val windowMin = node.params["windowMinutes"]?.toLongOrNull() ?: 10L
                     val fieldKey = node.params["dedupField"].orEmpty().trim()
@@ -236,6 +358,10 @@ object DagExecutor {
                     }
                     val key = "${flow.id}:${md5(dedupTarget)}"
                     val now = System.currentTimeMillis()
+                    if (dedupCache.size > 400) {
+                        val cutoff = now - 24L * 3_600_000L
+                        dedupCache.entries.removeIf { it.value < cutoff }
+                    }
                     val prev = dedupCache[key]
                     if (!dryRun && prev != null && (now - prev) < windowMin * 60_000L) {
                         traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "${windowMin}分钟内相同字段已去重"))
@@ -320,7 +446,7 @@ object DagExecutor {
 
             try {
                 when (node.type) {
-                    NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT -> {
+                    NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_TIME_WINDOW, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT -> {
                         // Post-processing secondary filter inside Section ③!
                         val (ok, _) = runConditionNode(node)
                         if (!ok) {
@@ -458,6 +584,16 @@ object DagExecutor {
                         traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "JS 执行完成"))
                     }
 
+                    NodeType.ACTION_DELAY -> {
+                        val sec = (node.params["seconds"]?.toIntOrNull() ?: 5).coerceIn(1, 3600)
+                        if (dryRun) {
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "试跑跳过延迟 ${sec} 秒"))
+                        } else {
+                            kotlinx.coroutines.delay(sec * 1000L)
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "已延迟 ${sec} 秒继续执行"))
+                        }
+                    }
+
                     NodeType.ACTION_WOL -> {
                         val devId = node.params["wolDeviceId"].orEmpty()
                         val savedDev = cfg.wolDevices.firstOrNull { it.id == devId }
@@ -491,12 +627,25 @@ object DagExecutor {
                         val finalBodyToSend = if (deviceFooter.isNotBlank()) "$currentText\n\n$deviceFooter" else currentText
 
                         val targets = cfg.channels.filter { it.enabled && (channelIds.contains(it.id) || channelIds.contains(it.name)) }
+                        val dnd = if (!dryRun && !flow.urgentBypassDnd) activeDndWindow(cfg) else null
                         if (dryRun) {
                             sentChannels.addAll(targets.map { it.name })
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, finalBodyToSend, "试跑目标渠道: ${targets.joinToString { it.name }}"))
+                        } else if (dnd != null && dnd.mode.equals("LOG_ONLY", true)) {
+                            sentChannels.add("免打扰(仅记日志)")
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, finalBodyToSend, "免打扰时段内仅记日志不推送"))
+                        } else if (dnd != null && dnd.mode.equals("QUEUE", true)) {
+                            targets.forEach { ch -> dndBuffer.add(Triple(ch.id, currentTitle, finalBodyToSend)) }
+                            sentChannels.add("免打扰(暂存汇总)")
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, finalBodyToSend, "免打扰时段内已暂存，结束后汇总推送"))
                         } else {
-                            val results = coroutineScope {
+                            val silentTargets = if (dnd != null && dnd.mode.equals("SILENT", true)) {
                                 targets.map { ch ->
+                                    if (ch.type == ChannelType.BARK) ch.copy(settings = ch.settings + ("level" to "passive")) else ch
+                                }
+                            } else targets
+                            val results = coroutineScope {
+                                silentTargets.map { ch ->
                                     async {
                                         val r = ChannelSender.send(ch, currentTitle, finalBodyToSend)
                                         ch.name to r

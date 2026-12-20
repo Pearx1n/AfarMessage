@@ -47,20 +47,25 @@ object PermissionChecker {
             )
         )
 
-        // 2. Accessibility Service (Setting + Live instance check against MIUI ghost state)
+        // 2. Accessibility Service: only required when user has enabled APP_FULLTEXT / SCREEN_WATCH / jsTasks!
+        val cfg = ConfigRepository.config.value
+        val needsA11y = cfg.flows.any {
+            it.enabled && (com.afarmessage.app.model.SourceType.APP_FULLTEXT in it.allSourceTypes() ||
+                com.afarmessage.app.model.SourceType.SCREEN_WATCH in it.allSourceTypes())
+        } || cfg.jsTasks.any { it.enabled }
         val a11ySettingOn = isAccessibilitySettingEnabled(context)
         val a11yAlive = AfarAccessibilityService.instance != null
         list.add(
             PermissionStatusItem(
                 key = "accessibility",
                 title = "无障碍服务",
-                subtitle = "读取长消息全文 & 执行自动签到脚本",
+                subtitle = if (needsA11y) "当前有长文/盯屏/脚本任务依赖无障碍" else "按需开启（用于长文抓取、盯屏与自动脚本）",
                 granted = a11yAlive,
-                required = true,
+                required = needsA11y,
                 statusText = when {
                     a11yAlive -> "运行正常"
                     a11ySettingOn -> "检测到假死（开关亮但进程未连）"
-                    else -> "未开启"
+                    else -> if (needsA11y) "未开启" else "未开启（按需）"
                 }
             )
         )

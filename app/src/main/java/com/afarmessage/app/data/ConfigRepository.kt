@@ -18,6 +18,8 @@ object ConfigRepository {
 
     private val gson: Gson = GsonBuilder().setPrettyPrinting().create()
     private lateinit var appContext: Context
+    private lateinit var db: AfarDatabase
+    private val dayFmt = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.getDefault())
 
     private val _config = MutableStateFlow(defaultConfig())
     val config: StateFlow<AppConfig> = _config.asStateFlow()
@@ -31,23 +33,30 @@ object ConfigRepository {
     @Synchronized
     fun init(context: Context) {
         appContext = context.applicationContext
+        com.afarmessage.app.service.AppLogger.init(appContext)
+        db = AfarDatabase(appContext)
         val cfgFile = File(appContext.filesDir, CONFIG_FILE)
         if (cfgFile.exists()) {
             runCatching {
                 val loaded = gson.fromJson(cfgFile.readText(), AppConfig::class.java)
                 if (loaded != null) _config.value = sanitizeConfig(loaded)
+            }.onFailure {
+                com.afarmessage.app.service.AppLogger.error("ConfigRepo", ErrorCodes.E8001_CONFIG_IO_FAIL, "Load config failed", it)
             }
         } else {
             saveConfig(_config.value)
         }
 
+        // One-time migration from legacy JSON logs file into SQLite
         val logFile = File(appContext.filesDir, LOGS_FILE)
         if (logFile.exists()) {
             runCatching {
                 val arr = gson.fromJson(logFile.readText(), Array<LogEntry>::class.java)
-                if (arr != null) _logs.value = arr.toList()
+                arr?.reversed()?.forEach { db.insertLog(it) }
+                logFile.delete()
             }
         }
+        _logs.value = db.queryLogs(limit = 300)
     }
 
     @Synchronized
@@ -57,9 +66,9 @@ object ConfigRepository {
         saveConfig(updated)
     }
 
-    /** Defensive normalization for Gson-deserialized legacy JSON where newly added fields may be null. */
+    /** Defensive normalization & automatic migration of legacy screenWatches into unified SCREEN_WATCH cards. */
     private fun sanitizeConfig(cfg: AppConfig): AppConfig {
-        val safeFlows = (cfg.flows ?: emptyList()).map { f ->
+        val baseFlows = (cfg.flows ?: emptyList()).map { f ->
             f.copy(
                 extraSourceTypes = f.extraSourceTypes ?: emptyList(),
                 conditionLogic = f.conditionLogic?.ifBlank { "ALL" } ?: "ALL",
@@ -68,14 +77,72 @@ object ConfigRepository {
                 targetPackages = f.targetPackages ?: emptyList(),
                 nodes = f.nodes ?: emptyList()
             )
+        }.toMutableList()
+
+        // One-time migration: convert legacy ScreenWatchRule entries into standard 4-section SCREEN_WATCH cards!
+        val legacyWatches = cfg.screenWatches ?: emptyList()
+        if (legacyWatches.isNotEmpty()) {
+            var nextOrd = ((baseFlows.maxOfOrNull { it.ruleOrder } ?: 0) / 10 + 1) * 10
+            for (rule in legacyWatches) {
+                if (baseFlows.any { it.id == "sw_${rule.id}" }) continue
+                val nodes = mutableListOf<FlowNode>()
+                nodes.add(
+                    FlowNode(
+                        type = NodeType.FORMAT_TEMPLATE,
+                        label = "盯屏变化模板",
+                        params = mapOf("title" to "盯屏变化 · ${rule.name}", "body" to "{{watch_changes}}")
+                    )
+                )
+                if (rule.channelId.isNotBlank()) {
+                    nodes.add(
+                        FlowNode(
+                            type = NodeType.OUTPUT_CHANNEL,
+                            label = "推送",
+                            params = mapOf("channelIds" to rule.channelId)
+                        )
+                    )
+                }
+                baseFlows.add(
+                    FlowPipeline(
+                        id = "sw_${rule.id}",
+                        ruleOrder = nextOrd,
+                        name = rule.name,
+                        enabled = rule.enabled,
+                        verifiedOnce = true,
+                        whisperSignatureApplied = true,
+                        sourceType = SourceType.SCREEN_WATCH,
+                        targetPackages = if (rule.targetPackage.isNotBlank()) listOf(rule.targetPackage) else emptyList(),
+                        screenWatch = ScreenWatchConfig(
+                            fullScreen = rule.fullScreen,
+                            leftRatio = rule.leftRatio,
+                            topRatio = rule.topRatio,
+                            rightRatio = rule.rightRatio,
+                            bottomRatio = rule.bottomRatio,
+                            watchText = rule.watchText,
+                            watchColor = rule.watchColor,
+                            watchPosition = rule.watchPosition,
+                            watchPixelDiff = rule.watchPixelDiff,
+                            pixelDiffThreshold = rule.pixelDiffThreshold,
+                            matchRegex = rule.matchRegex,
+                            intervalSeconds = rule.intervalSeconds.coerceAtLeast(2),
+                            foregroundOnly = rule.targetPackage.isNotBlank()
+                        ),
+                        nodes = nodes
+                    )
+                )
+                nextOrd += 10
+            }
         }
+
         return cfg.copy(
-            flows = safeFlows,
+            flows = baseFlows,
+            screenWatches = emptyList(),
+            dndWindows = cfg.dndWindows ?: emptyList(),
+            lastReportDates = cfg.lastReportDates ?: emptyMap(),
             channels = cfg.channels ?: emptyList(),
             keywords = cfg.keywords ?: emptyList(),
             jsTasks = cfg.jsTasks ?: emptyList(),
             wolDevices = cfg.wolDevices ?: emptyList(),
-            screenWatches = cfg.screenWatches ?: emptyList(),
             trashFlows = cfg.trashFlows ?: emptyList(),
             trashChannels = cfg.trashChannels ?: emptyList(),
             trashScripts = cfg.trashScripts ?: emptyList(),
@@ -92,10 +159,69 @@ object ConfigRepository {
 
     @Synchronized
     fun addLog(entry: LogEntry) {
-        val next = (listOf(entry) + _logs.value).take(200)
-        _logs.value = next
-        if (::appContext.isInitialized) {
-            runCatching { File(appContext.filesDir, LOGS_FILE).writeText(gson.toJson(next)) }
+        if (::db.isInitialized) {
+            db.insertLog(entry)
+            _logs.value = db.queryLogs(limit = 300)
+        } else {
+            _logs.value = (listOf(entry) + _logs.value).take(300)
+        }
+        if (!entry.success) {
+            com.afarmessage.app.service.AppLogger.warn("AppLog", entry.errorCode, "${entry.title} | ${entry.detail.take(160)}")
+        } else {
+            com.afarmessage.app.service.AppLogger.info("AppLog", "${entry.title} | ${entry.detail.take(120)}")
+        }
+    }
+
+    fun enqueueRetry(channelId: String, channelName: String, title: String, body: String, errorMsg: String) {
+        if (!::db.isInitialized) return
+        db.enqueueRetry(
+            RetryTaskRecord(
+                channelId = channelId,
+                channelName = channelName,
+                title = title,
+                body = body,
+                attempts = 0,
+                nextRetryAt = System.currentTimeMillis() + AfarDatabase.BACKOFF_MS[0],
+                lastError = errorMsg
+            )
+        )
+        com.afarmessage.app.service.AppLogger.warn("RetryQueue", ErrorCodes.E5001_CHANNEL_NETWORK, "Queued retry for $channelName: $errorMsg")
+    }
+
+    suspend fun processDueRetries(forceAll: Boolean = false) {
+        if (!::db.isInitialized) return
+        val due = db.queryDueRetries(includeAll = forceAll)
+        if (due.isEmpty()) return
+        val channels = _config.value.channels
+        for (task in due) {
+            val ch = channels.firstOrNull { it.id == task.channelId && it.enabled }
+            if (ch == null) {
+                db.removeRetry(task.id)
+                continue
+            }
+            val res = com.afarmessage.app.engine.ChannelSender.send(ch, task.title, task.body, allowEnqueueRetry = false)
+            if (res.isSuccess) {
+                db.removeRetry(task.id)
+                addLog(LogEntry(category = "SYSTEM", title = "离线补发成功 → ${ch.name}", detail = task.title, success = true))
+            } else {
+                val nextAttempts = task.attempts + 1
+                val err = res.exceptionOrNull()?.message ?: "重试失败"
+                if (nextAttempts >= AfarDatabase.MAX_RETRY_ATTEMPTS) {
+                    db.removeRetry(task.id)
+                    addLog(
+                        LogEntry(
+                            category = "SYSTEM",
+                            title = "离线补发已放弃 → ${ch.name}",
+                            detail = "已重试 ${AfarDatabase.MAX_RETRY_ATTEMPTS} 次仍失败：$err",
+                            success = false,
+                            errorCode = ErrorCodes.E5005_RETRY_EXHAUSTED
+                        )
+                    )
+                } else {
+                    val delayMs = AfarDatabase.BACKOFF_MS[nextAttempts.coerceAtMost(AfarDatabase.BACKOFF_MS.lastIndex)]
+                    db.updateRetryAttempt(task.id, nextAttempts, System.currentTimeMillis() + delayMs, err)
+                }
+            }
         }
     }
 
@@ -145,10 +271,11 @@ object ConfigRepository {
     fun trashLogsByIds(ids: Set<String>) {
         if (ids.isEmpty()) return
         val toTrash = _logs.value.filter { it.id in ids }
-        val remain = _logs.value.filterNot { it.id in ids }
-        _logs.value = remain
-        if (::appContext.isInitialized) {
-            runCatching { File(appContext.filesDir, LOGS_FILE).writeText(gson.toJson(remain)) }
+        if (::db.isInitialized) {
+            db.deleteLogsByIds(ids)
+            _logs.value = db.queryLogs(limit = 300)
+        } else {
+            _logs.value = _logs.value.filterNot { it.id in ids }
         }
         updateConfig { cfg -> cfg.copy(trashLogs = (toTrash + cfg.trashLogs).take(100)) }
     }
@@ -202,10 +329,8 @@ object ConfigRepository {
     }
 
     fun clearLogs() {
+        if (::db.isInitialized) db.clearAllLogs()
         _logs.value = emptyList()
-        if (::appContext.isInitialized) {
-            runCatching { File(appContext.filesDir, LOGS_FILE).writeText("[]") }
-        }
     }
 
     fun emitCardPulse(cardId: String) {
@@ -213,15 +338,24 @@ object ConfigRepository {
     }
 
     fun incrementFlowCount(flowId: String) {
+        val today = synchronized(dayFmt) { dayFmt.format(java.util.Date()) }
         updateConfig { cfg ->
             cfg.copy(
                 flows = cfg.flows.map { f ->
-                    if (f.id == flowId) f.copy(todayCount = f.todayCount + 1, lastTriggeredAt = System.currentTimeMillis())
-                    else f
+                    if (f.id == flowId) {
+                        val nextCount = if (f.lastCountDate == today) f.todayCount + 1 else 1
+                        f.copy(todayCount = nextCount, lastCountDate = today, lastTriggeredAt = System.currentTimeMillis())
+                    } else f
                 }
             )
         }
         emitCardPulse(flowId)
+    }
+
+    fun resetFlowCount(flowId: String) {
+        updateConfig { cfg ->
+            cfg.copy(flows = cfg.flows.map { f -> if (f.id == flowId) f.copy(todayCount = 0) else f })
+        }
     }
 
     // Global config export (.afarm)
@@ -241,9 +375,13 @@ object ConfigRepository {
     fun importJson(json: String): Result<AppConfig> = runCatching {
         val parsed = gson.fromJson(json, AppConfig::class.java)
             ?: throw IllegalArgumentException("配置文件为空或格式不正确")
-        _config.value = parsed
-        saveConfig(parsed)
-        parsed
+        val clean = sanitizeConfig(parsed)
+        _config.value = clean
+        saveConfig(clean)
+        if (::appContext.isInitialized) {
+            com.afarmessage.app.service.TaskScheduler.rescheduleAll(appContext)
+        }
+        clean
     }
 
     // Single card export / import (.afarc)
@@ -361,7 +499,7 @@ object ConfigRepository {
             script = """
                 // 彼信 Rhino JS 定时脚本示例
                 log("开始执行每日签到任务");
-                // var res = http.get("https://example.com/api/checkin");
+                // var res = httpGet("https://example.com/api/checkin");
                 notify("Bark 推送（示例）", "彼信签到回执", "示例脚本运行完成");
             """.trimIndent()
         )
