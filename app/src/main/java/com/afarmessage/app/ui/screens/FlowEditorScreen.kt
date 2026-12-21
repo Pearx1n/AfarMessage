@@ -61,14 +61,17 @@ private data class EditorRefSnapshot(
     val performanceMode: Boolean
 )
 
-private enum class EditorSection { COND, PROC, ACT }
+private enum class EditorSection { COND, PROC, ACT, FREE }
 
 private fun isCondNodeType(t: NodeType): Boolean = t in setOf(
-    NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_IP_CIDR, NodeType.FILTER_TIME_WINDOW, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT
+    NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_IP_CIDR,
+    NodeType.FILTER_TIME_WINDOW, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT,
+    NodeType.FILTER_USER_IDLE, NodeType.FILTER_FOREGROUND_APP
 )
 
 private fun isActionNodeType(t: NodeType): Boolean = t in setOf(
-    NodeType.OUTPUT_CHANNEL, NodeType.ACTION_DELAY, NodeType.ACTION_WOL, NodeType.ACTION_DISCARD
+    NodeType.OUTPUT_CHANNEL, NodeType.ACTION_DELAY, NodeType.ACTION_WOL, NodeType.ACTION_DISCARD,
+    NodeType.ACTION_LAUNCH_APP, NodeType.ACTION_GO_HOME
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -338,14 +341,21 @@ fun FlowEditorScreen(
             // SECTION ① 卡片信息 (Isolated composable to prevent full-page recomposition while typing)
             // =========================================================================
             item(key = "sec_1_info") {
+                val existingGroups = remember {
+                    ConfigRepository.config.value.flows.map { it.safeGroupName() }.filter { it.isNotBlank() }.distinct()
+                }
                 Section1CardInfo(
                     initialName = draft.name,
+                    initialGroupName = draft.safeGroupName(),
+                    existingGroups = existingGroups,
                     initialRuleOrder = draft.ruleOrder,
                     todayCount = draft.todayCount,
                     isScreenWatch = draft.isScreenWatchCard(),
+                    freePipeline = draft.freePipeline,
                     continueOnMatch = draft.continueOnMatch,
                     urgentBypassDnd = draft.urgentBypassDnd,
                     onNameChange = { v -> mutateDraft { it.copy(name = v) } },
+                    onGroupNameChange = { v -> mutateDraft { it.copy(groupName = v.trim()) } },
                     onOrderChange = { num -> mutateDraft { it.copy(ruleOrder = num) } },
                     onResetCount = {
                         ConfigRepository.resetFlowCount(draft.id)
@@ -358,6 +368,7 @@ fun FlowEditorScreen(
                             else it.copy(sourceType = SourceType.APP_NOTIFICATION, screenWatch = null)
                         }
                     },
+                    onFreePipelineChange = { on -> mutateDraft { it.copy(freePipeline = on) } },
                     onContinueChange = { on -> mutateDraft { it.copy(continueOnMatch = on) } },
                     onUrgentChange = { on -> mutateDraft { it.copy(urgentBypassDnd = on) } }
                 )
@@ -452,13 +463,56 @@ fun FlowEditorScreen(
                             SourceType.APP_NOTIFICATION to "App通知",
                             SourceType.APP_FULLTEXT to "长消息全文",
                             SourceType.SMS to "短信",
-                            SourceType.CALL to "来电"
+                            SourceType.CALL to "来电",
+                            SourceType.SCHEDULE to "定时循环"
                         ).forEach { (st, lbl) ->
                             val selected = st in activeSources
                             FilterChip(
                                 selected = selected,
                                 onClick = { toggleSource(st) },
                                 label = { Text(lbl, fontSize = 12.sp) }
+                            )
+                        }
+                    }
+
+                    // 2A-2. Schedule Interval Picker when SCHEDULE is selected
+                    if (SourceType.SCHEDULE in activeSources) {
+                        val curSec = draft.safeScheduleIntervalSeconds()
+                        var secInput by remember(draft.id, curSec) { mutableStateOf(curSec.toString()) }
+                        OutlinedTextField(
+                            value = secInput,
+                            onValueChange = { v ->
+                                val d = v.filter { it.isDigit() }
+                                secInput = d
+                                d.toIntOrNull()?.let { n ->
+                                    if (n >= 5) mutateDraft { it.copy(scheduleIntervalSeconds = n.coerceIn(5, 86400)) }
+                                }
+                            },
+                            label = { Text("定时循环间隔（秒，最小 5 秒）", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(15 to "15 秒", 20 to "20 秒", 60 to "1 分钟", 300 to "5 分钟", 900 to "15 分钟").forEach { (sec, lbl) ->
+                                FilterChip(
+                                    selected = curSec == sec,
+                                    onClick = {
+                                        secInput = sec.toString()
+                                        mutateDraft { it.copy(scheduleIntervalSeconds = sec) }
+                                    },
+                                    label = { Text(lbl, fontSize = 11.sp) }
+                                )
+                            }
+                        }
+                        Surface(shape = RoundedCornerShape(10.dp), color = c.bg, border = BorderStroke(1.dp, c.blue.copy(alpha = 0.35f))) {
+                            Text(
+                                "提示：多个定时卡片自动共享互斥锁，不会互相抢屏；使用「启动/切换应用」建议同时开启无障碍与后台弹出界面权限。",
+                                fontSize = 11.sp,
+                                color = c.textSecondary,
+                                modifier = Modifier.padding(10.dp)
                             )
                         }
                     }
@@ -599,6 +653,9 @@ fun FlowEditorScreen(
 
                     HorizontalDivider(color = c.border)
 
+                    if (draft.freePipeline) {
+                        Text("自由流水线模式已开启：下方积木按从上到下顺序自由混排执行", fontSize = 11.sp, color = c.purple, fontWeight = FontWeight.Medium)
+                    } else {
                     // 2C. Condition AND / OR Toggle
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -668,9 +725,73 @@ fun FlowEditorScreen(
                         Spacer(Modifier.width(4.dp))
                         Text("添加匹配条件（关键词/与或非/正则/去重）", fontSize = 12.sp, color = c.green, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    } // end !draft.freePipeline
                 }
             }
 
+            if (draft.freePipeline) {
+                // =========================================================================
+                // FREE PIPELINE UNIFIED BLOCK LIST (Any order: Condition / Process / Action)
+                // =========================================================================
+                item(key = "sec_free_pipeline") {
+                    SectionContainer(
+                        stepBadge = "∞",
+                        title = "自由流水线积木（任意顺序混排）",
+                        subtitle = "条件、加工与动作可交替穿插，严格按从上往下顺序执行",
+                        accent = c.purple
+                    ) {
+                        if (draft.nodes.isEmpty()) {
+                            Text("暂未添加积木，点击下方按钮自由拼装条件、延迟、切应用与推送", fontSize = 11.sp, color = c.textMuted)
+                        } else {
+                            draft.nodes.forEachIndexed { idx, node ->
+                                val bAccent = when {
+                                    isCondNodeType(node.type) -> c.green
+                                    isActionNodeType(node.type) -> c.amber
+                                    else -> c.purple
+                                }
+                                SectionNodeBlock(
+                                    node = node,
+                                    trace = lastRunResult?.traces?.firstOrNull { it.nodeId == node.id },
+                                    badgeText = node.type.category,
+                                    accentColor = bAccent,
+                                    canMoveUp = idx > 0,
+                                    canMoveDown = idx < draft.nodes.lastIndex,
+                                    onMoveUp = {
+                                        mutateDraft { f ->
+                                            val list = f.nodes.toMutableList()
+                                            val item = list.removeAt(idx)
+                                            list.add(idx - 1, item)
+                                            f.copy(nodes = list)
+                                        }
+                                    },
+                                    onMoveDown = {
+                                        mutateDraft { f ->
+                                            val list = f.nodes.toMutableList()
+                                            val item = list.removeAt(idx)
+                                            list.add(idx + 1, item)
+                                            f.copy(nodes = list)
+                                        }
+                                    },
+                                    onClick = { editNodeIndex = idx },
+                                    onMore = { longPressIndex = idx }
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                replaceTargetIndex = null
+                                addPickerSection = EditorSection.FREE
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            border = BorderStroke(1.dp, c.purple.copy(alpha = 0.5f))
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = c.purple, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("添加任意积木（条件 / 加工 / 动作）", fontSize = 12.sp, color = c.purple, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            } else {
             // =========================================================================
             // SECTION ③ 内容加工（段内自由插拔 · 可选） (Strict Position 3)
             // =========================================================================
@@ -751,6 +872,8 @@ fun FlowEditorScreen(
                                 badgeText = when (node.type) {
                                     NodeType.OUTPUT_CHANNEL -> "推送"
                                     NodeType.ACTION_DELAY -> "延迟"
+                                    NodeType.ACTION_LAUNCH_APP -> "切应用"
+                                    NodeType.ACTION_GO_HOME -> "回桌面"
                                     NodeType.ACTION_WOL -> "唤醒"
                                     NodeType.ACTION_DISCARD -> "静默"
                                     else -> "动作"
@@ -794,6 +917,7 @@ fun FlowEditorScreen(
                     }
                 }
             }
+            } // end else (!draft.freePipeline)
         }
     }
 
@@ -801,39 +925,48 @@ fun FlowEditorScreen(
     // Section-scoped Add / Replace Node Picker Dialog
     // =========================================================================
     addPickerSection?.let { sec ->
+        val condOpts = listOf(
+            NodeType.FILTER_TAGS to "包含、不包含或完全等于某些关键词即可触发",
+            NodeType.FILTER_USER_IDLE to "最近 N 秒内没有人工触摸屏幕才继续（防抢操作）",
+            NodeType.FILTER_FOREGROUND_APP to "判断当前手机前台是不是指定 App（如彼信/微信）",
+            NodeType.FILTER_IP_CIDR to "直接粘贴 IP 或网段（如 192.168.1.0/24），自动精准筛选",
+            NodeType.FILTER_TIME_WINDOW to "只在指定时间或星期生效（支持跨午夜）",
+            NodeType.FILTER_LOGIC to "同时满足多个词，或满足其中任意一个词",
+            NodeType.FILTER_DEDUP to "几分钟内收到重复内容只提醒一次",
+            NodeType.FILTER_REGEX to "进阶：使用正则表达式筛选内容",
+            NodeType.STAT_COUNT to "同一类消息累计达到指定次数才提醒"
+        )
+        val procOpts = listOf(
+            NodeType.AGGREGATE_CORRELATE to "攒齐多条消息合并比对：两边状态不一致、多处同时报、或状态变化才提醒",
+            NodeType.TEXT_INSERT to "在消息开头、中间或末尾插入文字、电量或信号",
+            NodeType.TEXT_REGEX_EXTRACT to "从长消息里提取关键片段（如验证码、单号）",
+            NodeType.TEXT_SPLIT_JOIN to "遇到指定符号自动换行，方便手机阅读",
+            NodeType.TEXT_FIELD_EXTRACT to "只保留关心的几行字段，精简消息内容",
+            NodeType.TEXT_REGEX_REPLACE to "把多余文字替换或清理掉",
+            NodeType.TEXT_TRUNCATE to "限制推送字数或行数，避免太长",
+            NodeType.FORMAT_TEMPLATE to "自定义推送出来的标题和正文样式",
+            NodeType.FILTER_TAGS to "加工后再筛一次：对提取后的内容二次筛选",
+            NodeType.JS_PROCESS to "进阶：用脚本自定义处理逻辑"
+        )
+        val actOpts = listOf(
+            NodeType.OUTPUT_CHANNEL to "发送到微信/邮箱/Bark 等，支持多处同发或备用通道兜底",
+            NodeType.ACTION_LAUNCH_APP to "启动指定 App 或将彼信/微信切换至前台",
+            NodeType.ACTION_GO_HOME to "执行返回桌面（将当前前台 App 退回后台）",
+            NodeType.ACTION_DELAY to "等几秒到几十分钟后再执行下一步",
+            NodeType.ACTION_WOL to "发送魔术包远程打开局域网里的电脑或 NAS",
+            NodeType.ACTION_DISCARD to "匹配后不发通知，只悄悄记在日志里"
+        )
         val options: List<Pair<NodeType, String>> = when (sec) {
-            EditorSection.COND -> listOf(
-                NodeType.FILTER_TAGS to "包含、不包含或完全等于某些关键词即可触发",
-                NodeType.FILTER_IP_CIDR to "直接粘贴 IP 或网段（如 192.168.1.0/24），自动精准筛选",
-                NodeType.FILTER_TIME_WINDOW to "只在指定时间或星期生效（支持跨午夜）",
-                NodeType.FILTER_LOGIC to "同时满足多个词，或满足其中任意一个词",
-                NodeType.FILTER_DEDUP to "几分钟内收到重复内容只提醒一次",
-                NodeType.FILTER_REGEX to "进阶：使用正则表达式筛选内容",
-                NodeType.STAT_COUNT to "同一类消息累计达到指定次数才提醒"
-            )
-            EditorSection.PROC -> listOf(
-                NodeType.AGGREGATE_CORRELATE to "攒齐多条消息合并比对：两边状态不一致、多处同时报、或状态变化才提醒",
-                NodeType.TEXT_INSERT to "在消息开头、中间或末尾插入文字、电量或信号",
-                NodeType.TEXT_REGEX_EXTRACT to "从长消息里提取关键片段（如验证码、单号）",
-                NodeType.TEXT_SPLIT_JOIN to "遇到指定符号自动换行，方便手机阅读",
-                NodeType.TEXT_FIELD_EXTRACT to "只保留关心的几行字段，精简消息内容",
-                NodeType.TEXT_REGEX_REPLACE to "把多余文字替换或清理掉",
-                NodeType.TEXT_TRUNCATE to "限制推送字数或行数，避免太长",
-                NodeType.FORMAT_TEMPLATE to "自定义推送出来的标题和正文样式",
-                NodeType.FILTER_TAGS to "加工后再筛一次：对提取后的内容二次筛选",
-                NodeType.JS_PROCESS to "进阶：用脚本自定义处理逻辑"
-            )
-            EditorSection.ACT -> listOf(
-                NodeType.OUTPUT_CHANNEL to "发送到微信/邮箱/Bark 等，支持多处同发或备用通道兜底",
-                NodeType.ACTION_DELAY to "等几秒到几十分钟后再执行下一步",
-                NodeType.ACTION_WOL to "发送魔术包远程打开局域网里的电脑或 NAS",
-                NodeType.ACTION_DISCARD to "匹配后不发通知，只悄悄记在日志里"
-            )
+            EditorSection.COND -> condOpts
+            EditorSection.PROC -> procOpts
+            EditorSection.ACT -> actOpts
+            EditorSection.FREE -> condOpts + actOpts + procOpts.filterNot { it.first == NodeType.FILTER_TAGS }
         }
         val titleText = when (sec) {
             EditorSection.COND -> if (replaceTargetIndex == null) "② 添加匹配条件" else "替换为其他匹配条件"
             EditorSection.PROC -> if (replaceTargetIndex == null) "③ 添加内容加工积木" else "替换为其他加工积木"
             EditorSection.ACT -> if (replaceTargetIndex == null) "④ 添加执行动作" else "替换为其他执行动作"
+            EditorSection.FREE -> if (replaceTargetIndex == null) "添加自由流水线积木" else "替换为其他积木"
         }
 
         AlertDialog(
@@ -850,6 +983,9 @@ fun FlowEditorScreen(
                             onClick = {
                                 val initParams = when {
                                     nt == NodeType.FILTER_TAGS -> mapOf("matchAction" to "PARTIAL")
+                                    nt == NodeType.FILTER_USER_IDLE -> mapOf("idleSeconds" to "20")
+                                    nt == NodeType.FILTER_FOREGROUND_APP -> mapOf("matchMode" to "NOT_EQUALS", "packageName" to ctx.packageName)
+                                    nt == NodeType.ACTION_LAUNCH_APP -> mapOf("packageName" to ctx.packageName, "skipIfForeground" to "true")
                                     nt == NodeType.ACTION_DISCARD -> mapOf("silentLog" to "true")
                                     nt == NodeType.TEXT_INSERT -> mapOf("position" to "after")
                                     else -> emptyMap()
@@ -872,7 +1008,7 @@ fun FlowEditorScreen(
                                     targetIdx = when (sec) {
                                         EditorSection.COND -> condEndIdx
                                         EditorSection.PROC -> firstActionIdx
-                                        EditorSection.ACT -> draft.nodes.size
+                                        EditorSection.ACT, EditorSection.FREE -> draft.nodes.size
                                     }
                                     mutateDraft { f ->
                                         val list = f.nodes.toMutableList()
@@ -1184,20 +1320,26 @@ fun FlowEditorScreen(
 @Composable
 private fun Section1CardInfo(
     initialName: String,
+    initialGroupName: String,
+    existingGroups: List<String>,
     initialRuleOrder: Int,
     todayCount: Int,
     isScreenWatch: Boolean,
+    freePipeline: Boolean,
     continueOnMatch: Boolean,
     urgentBypassDnd: Boolean,
     onNameChange: (String) -> Unit,
+    onGroupNameChange: (String) -> Unit,
     onOrderChange: (Int) -> Unit,
     onResetCount: () -> Unit,
     onModeSwitch: (Boolean) -> Unit,
+    onFreePipelineChange: (Boolean) -> Unit,
     onContinueChange: (Boolean) -> Unit,
     onUrgentChange: (Boolean) -> Unit
 ) {
     val c = LocalEnteColors.current
     var nameText by remember(initialName.isEmpty()) { mutableStateOf(initialName) }
+    var groupText by remember(initialGroupName) { mutableStateOf(initialGroupName) }
     var orderText by remember { mutableStateOf(initialRuleOrder.toString()) }
     var showCardAdv by remember { mutableStateOf(false) }
 
@@ -1231,17 +1373,60 @@ private fun Section1CardInfo(
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
+        OutlinedTextField(
+            value = groupText,
+            onValueChange = { v ->
+                groupText = v
+                onGroupNameChange(v)
+            },
+            label = { Text("所属卡片组（选填，同组自动折叠为树状场景组）", fontSize = 12.sp) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (existingGroups.isNotEmpty()) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                existingGroups.forEach { g ->
+                    FilterChip(
+                        selected = groupText.trim() == g,
+                        onClick = {
+                            val next = if (groupText.trim() == g) "" else g
+                            groupText = next
+                            onGroupNameChange(next)
+                        },
+                        label = { Text(g, fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
         TextButton(
             onClick = { showCardAdv = !showCardAdv },
             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
         ) {
             Text(
-                if (showCardAdv) "收起进阶选项 ▴" else "⚙ 展开进阶选项（优先级 #${initialRuleOrder} / 级联 / 免打扰）▾",
+                if (showCardAdv) "收起进阶选项 ▴" else "⚙ 展开进阶选项（自由流水线 / 优先级 #${initialRuleOrder} / 级联）▾",
                 fontSize = 11.sp,
                 color = c.textSecondary
             )
         }
         if (showCardAdv) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("自由流水线模式", fontSize = 13.sp, color = c.textPrimary, fontWeight = FontWeight.Medium)
+                    Text(
+                        if (freePipeline) "已开启：解除 4 段限制，条件/加工/动作可自由混排"
+                        else "默认关闭：按标准 4 段式引导编辑",
+                        fontSize = 11.sp, color = c.textSecondary
+                    )
+                }
+                Switch(checked = freePipeline, onCheckedChange = onFreePipelineChange)
+            }
             OutlinedTextField(
                 value = orderText,
                 onValueChange = { v ->
@@ -1778,6 +1963,56 @@ private fun NodeParamEditDialogV2(
                             Text("静默记入本地日志", fontSize = 13.sp, color = c.textPrimary)
                             Switch(checked = p["silentLog"] != "false", onCheckedChange = { p["silentLog"] = it.toString() })
                         }
+                    }
+                    NodeType.FILTER_USER_IDLE -> {
+                        OutlinedTextField(
+                            value = p["idleSeconds"] ?: "20",
+                            onValueChange = { p["idleSeconds"] = it.filter { ch -> ch.isDigit() } },
+                            label = { Text("人工空闲保护时长（秒）") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text("最近这么长时间内如果你在操作手机，本轮自动跳过，绝不打断你。", fontSize = 11.sp, color = c.textSecondary)
+                    }
+                    NodeType.FILTER_FOREGROUND_APP -> {
+                        val mm = (p["matchMode"] ?: "NOT_EQUALS").uppercase()
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(selected = mm != "EQUALS", onClick = { p["matchMode"] = "NOT_EQUALS" }, label = { Text("当前前台 ≠ 目标应用", fontSize = 11.sp) })
+                            FilterChip(selected = mm == "EQUALS", onClick = { p["matchMode"] = "EQUALS" }, label = { Text("当前前台 = 目标应用", fontSize = 11.sp) })
+                        }
+                        OutlinedTextField(
+                            value = p["packageName"].orEmpty(),
+                            onValueChange = { p["packageName"] = it.trim() },
+                            label = { Text("目标应用包名") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(selected = p["packageName"] == "com.afarmessage.app", onClick = { p["packageName"] = "com.afarmessage.app" }, label = { Text("彼信", fontSize = 11.sp) })
+                            FilterChip(selected = p["packageName"] == "com.tencent.mm", onClick = { p["packageName"] = "com.tencent.mm" }, label = { Text("微信", fontSize = 11.sp) })
+                            FilterChip(selected = p["packageName"] == "com.tencent.wework", onClick = { p["packageName"] = "com.tencent.wework" }, label = { Text("企业微信", fontSize = 11.sp) })
+                        }
+                    }
+                    NodeType.ACTION_LAUNCH_APP -> {
+                        OutlinedTextField(
+                            value = p["packageName"].orEmpty(),
+                            onValueChange = { p["packageName"] = it.trim() },
+                            label = { Text("要启动或切换前台的应用包名") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(selected = p["packageName"] == "com.afarmessage.app", onClick = { p["packageName"] = "com.afarmessage.app" }, label = { Text("切回彼信", fontSize = 11.sp) })
+                            FilterChip(selected = p["packageName"] == "com.tencent.mm", onClick = { p["packageName"] = "com.tencent.mm" }, label = { Text("启动微信", fontSize = 11.sp) })
+                            FilterChip(selected = p["packageName"] == "com.tencent.wework", onClick = { p["packageName"] = "com.tencent.wework" }, label = { Text("启动企微", fontSize = 11.sp) })
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("已在前台时跳过重复启动", fontSize = 12.sp, color = c.textPrimary)
+                            Switch(checked = p["skipIfForeground"] != "false", onCheckedChange = { p["skipIfForeground"] = it.toString() })
+                        }
+                    }
+                    NodeType.ACTION_GO_HOME -> {
+                        Text("执行后模拟按下 Home 键返回桌面，将当前前台应用退回后台运行（需开启无障碍权限）。", fontSize = 12.sp, color = c.textSecondary)
                     }
                     NodeType.OUTPUT_CHANNEL -> {
                         var showOutAdv by remember { mutableStateOf(false) }

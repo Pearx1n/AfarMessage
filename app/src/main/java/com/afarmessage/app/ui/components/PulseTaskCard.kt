@@ -115,6 +115,168 @@ fun Modifier.afarFloatingShadow(
     )
 }
 
+/**
+ * Reusable Style 5 · Quiet Rising Constellation Stars & Links + Scroll Inertia + Breeze Sweep overlay.
+ * Used by GuidedCardGroupItem header & expanded child cards so grouped cards share the exact same living rhythm as standalone cards.
+ */
+@Composable
+fun ConstellationStarsCanvas(
+    active: Boolean,
+    performanceMode: Boolean,
+    accentColor: Color,
+    pulseTrigger: Int,
+    cardWindowTopY: Float,
+    modifier: Modifier = Modifier
+) {
+    val ctx = LocalContext.current
+    val c = LocalEnteColors.current
+    val scrollVelProvider = LocalListScrollVelocity.current
+    val reduceMotion = remember(ctx, performanceMode) {
+        performanceMode || runCatching {
+            Settings.Global.getFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
+    }
+
+    val fireflyPhase = if (active && !reduceMotion) {
+        val inf = rememberInfiniteTransition(label = "groupFirefly")
+        inf.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 22_000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "groupFireflyPhase"
+        ).value
+    } else 0f
+
+    val tideR = remember { Animatable(0f) }
+    val tideA = remember { Animatable(0f) }
+    LaunchedEffect(pulseTrigger) {
+        if (pulseTrigger > 0 && !reduceMotion) {
+            tideR.snapTo(0f)
+            tideA.snapTo(0.85f)
+            launch { tideR.animateTo(1.06f, tween(1700, easing = CubicBezierEasing(0.18f, 0.72f, 0.25f, 1f))) }
+            delay(650L)
+            tideA.animateTo(0f, tween(1100))
+        }
+    }
+
+    if (!active || reduceMotion) return
+
+    Canvas(modifier = modifier) {
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
+        val fieldHeightPx = 1750f
+        val scrollVel = scrollVelProvider().coerceIn(-520f, 520f)
+        val rA = tideR.value
+        val aA = tideA.value
+        val sweeping = rA > 0.01f && aA > 0.01f
+        val breezeFrontX = if (sweeping) size.width * rA else -1f
+        val starColor = if (c.isDark) {
+            Color(
+                red = (accentColor.red + 0.34f).coerceAtMost(1f),
+                green = (accentColor.green + 0.34f).coerceAtMost(1f),
+                blue = (accentColor.blue + 0.34f).coerceAtMost(1f),
+                alpha = 1f
+            )
+        } else accentColor
+
+        val ptsX = FloatArray(24)
+        val ptsY = FloatArray(24)
+        val ptsA = FloatArray(24)
+        var ptsCount = 0
+
+        for (i in 0 until 24) {
+            val s1 = ((i * 37 + 13) % 100) / 100f
+            val s2 = ((i * 61 + 29) % 100) / 100f
+            val speedMul = 1f + (i % 3) * 0.22f
+            val scrollShift = scrollVel * (0.09f + (i % 3) * 0.025f)
+            val globalY = (((s2 - fireflyPhase * speedMul) % 1f + 1f) % 1f) * fieldHeightPx + scrollShift
+            val localY = globalY - (cardWindowTopY % fieldHeightPx)
+            val yInCard = when {
+                localY in -12f..(size.height + 12f) -> localY
+                (localY + fieldHeightPx) in -12f..(size.height + 12f) -> localY + fieldHeightPx
+                (localY - fieldHeightPx) in -12f..(size.height + 12f) -> localY - fieldHeightPx
+                else -> continue
+            }
+
+            val baseXFrac = if (i % 4 != 0) (0.44f + s1 * 0.49f) else (0.14f + s1 * 0.30f)
+            val swayPx = sin((fireflyPhase * 2f * PI * (2 + i % 3) + i * 1.1).toDouble()).toFloat() * 7.dp.toPx()
+            var px = size.width * baseXFrac + swayPx
+
+            var windBoost = 0f
+            if (breezeFrontX > 0f) {
+                val dist = abs(px - breezeFrontX)
+                val band = 82.dp.toPx()
+                if (dist < band) {
+                    val f = (1f - dist / band) * aA
+                    px += f * 48.dp.toPx()
+                    windBoost = f
+                } else if (px < breezeFrontX) {
+                    val trail = (1f - ((breezeFrontX - px) / size.width).coerceIn(0f, 1f)) * aA
+                    px += trail * 20.dp.toPx()
+                    windBoost = trail * 0.45f
+                }
+            }
+
+            val edgeDist = minOf(yInCard, size.height - yInCard)
+            val edgeAlpha = (edgeDist / 12.dp.toPx()).coerceIn(0f, 1f)
+            val twinkle = 0.58f + 0.42f * sin((fireflyPhase * 2f * PI * (5 + i % 4) + i * 1.7).toDouble()).toFloat()
+            val baseVis = if (c.isDark) 0.56f else 0.50f
+            val alpha = ((baseVis + (i % 3) * 0.08f) * twinkle + windBoost * 0.32f).coerceAtMost(0.92f) * edgeAlpha
+            if (alpha <= 0.04f) continue
+
+            if (ptsCount < 24) {
+                ptsX[ptsCount] = px
+                ptsY[ptsCount] = yInCard
+                ptsA[ptsCount] = alpha
+                ptsCount++
+            }
+
+            val nodeR = (1.5f + (i % 3) * 0.38f + windBoost * 0.45f).dp.toPx()
+            drawCircle(color = starColor.copy(alpha = alpha), radius = nodeR, center = Offset(px, yInCard))
+        }
+
+        val maxLinkDist = 72.dp.toPx()
+        for (a in 0 until ptsCount) {
+            for (b in a + 1 until ptsCount) {
+                val d = hypot(ptsX[a] - ptsX[b], ptsY[a] - ptsY[b])
+                if (d < maxLinkDist) {
+                    val linkAlpha = (1f - d / maxLinkDist) * minOf(ptsA[a], ptsA[b]) * 0.52f
+                    if (linkAlpha > 0.02f) {
+                        drawLine(
+                            color = accentColor.copy(alpha = linkAlpha),
+                            start = Offset(ptsX[a], ptsY[a]),
+                            end = Offset(ptsX[b], ptsY[b]),
+                            strokeWidth = 0.9.dp.toPx(),
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+            }
+        }
+
+        if (sweeping) {
+            val frontX = (size.width * rA).coerceIn(0f, size.width)
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, accentColor.copy(alpha = 0.12f * aA), Color.Transparent),
+                    startX = (frontX - 72.dp.toPx()).coerceAtLeast(0f),
+                    endX = (frontX + 20.dp.toPx()).coerceAtMost(size.width)
+                ),
+                size = size
+            )
+            drawLine(
+                color = accentColor.copy(alpha = 0.60f * aA),
+                start = Offset(0f, size.height - 1.5.dp.toPx()),
+                end = Offset(frontX, size.height - 1.5.dp.toPx()),
+                strokeWidth = 2.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
 fun triggerHaptic(context: Context, strong: Boolean = false) {
     runCatching {
         @Suppress("DEPRECATION")

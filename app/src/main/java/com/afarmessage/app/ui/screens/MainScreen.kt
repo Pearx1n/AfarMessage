@@ -55,8 +55,11 @@ import com.afarmessage.app.model.*
 import com.afarmessage.app.service.*
 import com.afarmessage.app.ui.components.AppRoute
 import com.afarmessage.app.ui.components.BookPageRouter
+import com.afarmessage.app.ui.components.ConstellationStarsCanvas
 import com.afarmessage.app.ui.components.EnteCardBottomSheet
 import com.afarmessage.app.ui.components.afarFloatingShadow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -181,13 +184,14 @@ fun MainScreen(
     var longPressedFlow by remember { mutableStateOf<FlowPipeline?>(null) }
     var longPressedTask by remember { mutableStateOf<JsTask?>(null) }
     var quickRenameFlow by remember { mutableStateOf<FlowPipeline?>(null) }
+    val expandedGroups = remember { mutableStateMapOf<String, Boolean>() }
 
     fun colorForSource(st: SourceType): Color = when (st) {
         SourceType.APP_NOTIFICATION, SourceType.APP_FULLTEXT -> c.green
         SourceType.SMS -> c.blue
         SourceType.CALL -> c.amber
         SourceType.SCREEN_WATCH -> c.purple
-        SourceType.SCHEDULE -> c.purple
+        SourceType.SCHEDULE -> c.blue
     }
 
     fun iconForSource(st: SourceType): ImageVector = when (st) {
@@ -195,7 +199,7 @@ fun MainScreen(
         SourceType.SMS -> Icons.Default.Sms
         SourceType.CALL -> Icons.Default.Call
         SourceType.SCREEN_WATCH -> Icons.Default.Visibility
-        SourceType.SCHEDULE -> Icons.Default.Code
+        SourceType.SCHEDULE -> Icons.Default.Schedule
     }
 
     fun colorForLogCategory(cat: String): Pair<String, Color> = when (cat) {
@@ -819,6 +823,7 @@ fun MainScreen(
                                     Triple("app", "软件", Icons.Default.Apps to c.green),
                                     Triple("sms", "短信", Icons.Default.Sms to c.blue),
                                     Triple("call", "电话", Icons.Default.Call to c.amber),
+                                    Triple("schedule", "定时", Icons.Default.Schedule to c.blue),
                                     Triple("watch", "盯屏", Icons.Default.Visibility to c.purple),
                                     Triple("script", "脚本", Icons.Default.Code to c.purple)
                                 ).forEach { (k, lbl, iconColor) ->
@@ -1063,10 +1068,11 @@ fun MainScreen(
                                     "app" -> SourceType.APP_NOTIFICATION in srcs || SourceType.APP_FULLTEXT in srcs
                                     "sms" -> SourceType.SMS in srcs
                                     "call" -> SourceType.CALL in srcs
+                                    "schedule" -> SourceType.SCHEDULE in srcs
                                     "watch" -> SourceType.SCREEN_WATCH in srcs
                                     else -> false
                                 }
-                                matchT && (searchQuery.isBlank() || f.name.contains(searchQuery, true))
+                                matchT && (searchQuery.isBlank() || f.name.contains(searchQuery, true) || f.safeGroupName().contains(searchQuery, true))
                             }.sortedBy { it.ruleOrder }
                             val matchingScripts = if (typeFilter == "all" || typeFilter == "script") {
                                 config.jsTasks.filter { searchQuery.isBlank() || it.name.contains(searchQuery, true) }
@@ -1095,18 +1101,69 @@ fun MainScreen(
                                     }
                                 }
                             } else {
-                                items(matchingFlows, key = { "flow_${it.id}" }) { flow ->
-                                    FlowCardItem(
-                                        flow, config, c, config.cardLayoutMode,
-                                        colorForSource(flow.sourceType), iconForSource(flow.sourceType),
-                                        isFlowUsable(flow), pulseCounts[flow.id] ?: 0,
-                                        onClick = { editingFlowId = flow.id },
-                                        onLongClick = { longPressedFlow = flow },
-                                        onRequestDelete = {
-                                            if (flow.locked) Toast.makeText(ctx, "卡片已锁定，请先左滑解锁", Toast.LENGTH_SHORT).show()
-                                            else pendingDeleteFlow = flow
-                                        }
-                                    )
+                                // Group flows with the same non-blank groupName into Style B Guided Tree Group Cards
+                                val seenGroups = mutableSetOf<String>()
+                                val displayItems = mutableListOf<Any>()
+                                matchingFlows.forEach { f ->
+                                    val g = f.safeGroupName()
+                                    if (g.isBlank()) {
+                                        displayItems.add(f)
+                                    } else if (seenGroups.add(g)) {
+                                        val members = matchingFlows.filter { it.safeGroupName() == g }
+                                        displayItems.add(g to members)
+                                    }
+                                }
+
+                                items(displayItems, key = { item ->
+                                    when (item) {
+                                        is FlowPipeline -> "flow_${item.id}"
+                                        is Pair<*, *> -> "group_${item.first}"
+                                        else -> item.hashCode()
+                                    }
+                                }) { entry ->
+                                    if (entry is FlowPipeline) {
+                                        FlowCardItem(
+                                            entry, config, c, config.cardLayoutMode,
+                                            colorForSource(entry.sourceType), iconForSource(entry.sourceType),
+                                            isFlowUsable(entry), pulseCounts[entry.id] ?: 0,
+                                            onClick = { editingFlowId = entry.id },
+                                            onLongClick = { longPressedFlow = entry },
+                                            onRequestDelete = {
+                                                if (entry.locked) Toast.makeText(ctx, "卡片已锁定，请先左滑解锁", Toast.LENGTH_SHORT).show()
+                                                else pendingDeleteFlow = entry
+                                            }
+                                        )
+                                    } else if (entry is Pair<*, *>) {
+                                        val groupName = entry.first as String
+                                        @Suppress("UNCHECKED_CAST")
+                                        val members = entry.second as List<FlowPipeline>
+                                        val isExp = expandedGroups[groupName] ?: false
+                                        GuidedCardGroupItem(
+                                            groupName = groupName,
+                                            members = members,
+                                            expanded = isExp,
+                                            performanceMode = config.performanceMode,
+                                            pulseCounts = pulseCounts,
+                                            c = c,
+                                            colorForSource = ::colorForSource,
+                                            onToggleExpand = { expandedGroups[groupName] = !isExp },
+                                            onMasterToggle = { on ->
+                                                val ids = members.map { it.id }.toSet()
+                                                ConfigRepository.updateConfig { cfg ->
+                                                    cfg.copy(flows = cfg.flows.map { if (it.id in ids) it.copy(enabled = on) else it })
+                                                }
+                                                if (on) members.forEach { ConfigRepository.emitCardPulse(it.id) }
+                                            },
+                                            onToggleMember = { m, on ->
+                                                ConfigRepository.updateConfig { cfg ->
+                                                    cfg.copy(flows = cfg.flows.map { if (it.id == m.id) it.copy(enabled = on) else it })
+                                                }
+                                                if (on) ConfigRepository.emitCardPulse(m.id)
+                                            },
+                                            onClickMember = { m -> editingFlowId = m.id },
+                                            onLongClickMember = { m -> longPressedFlow = m }
+                                        )
+                                    }
                                 }
                             }
 
@@ -1426,6 +1483,252 @@ private fun SubChip(label: String, icon: ImageVector, accent: Color, active: Boo
     ) {
         Icon(icon, contentDescription = null, tint = if (active) c.bg else accent, modifier = Modifier.size(if (active && !perf) 15.dp else 13.dp))
         Text(label, fontSize = 12.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) c.bg else c.textSecondary)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GuidedCardGroupItem(
+    groupName: String,
+    members: List<FlowPipeline>,
+    expanded: Boolean,
+    performanceMode: Boolean,
+    pulseCounts: Map<String, Int>,
+    c: com.afarmessage.app.ui.theme.EnteColors,
+    colorForSource: (SourceType) -> Color,
+    onToggleExpand: () -> Unit,
+    onMasterToggle: (Boolean) -> Unit,
+    onToggleMember: (FlowPipeline, Boolean) -> Unit,
+    onClickMember: (FlowPipeline) -> Unit,
+    onLongClickMember: (FlowPipeline) -> Unit
+) {
+    val activeCount = members.count { it.enabled }
+    val allEnabled = activeCount == members.size && members.isNotEmpty()
+    val anyEnabled = activeCount > 0
+    val totalToday = members.sumOf { it.todayCount }
+    val groupPulse = members.sumOf { pulseCounts[it.id] ?: 0 }
+    var headerTopY by remember { mutableFloatStateOf(0f) }
+    val statusText = when {
+        allEnabled -> "全部运行中"
+        anyEnabled -> "运行中 ($activeCount/${members.size})"
+        else -> "已暂停"
+    }
+    val chevronRot by animateFloatAsState(targetValue = if (expanded) 180f else 0f, label = "groupChevron")
+
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Style B Group Header Card with Style 5 Breathing Micro-Star Constellation
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = if (anyEnabled) c.card else c.cardDisabled,
+            border = BorderStroke(1.dp, c.border),
+            modifier = Modifier
+                .fillMaxWidth()
+                .afarFloatingShadow(cornerRadius = 18.dp, blurRadius = 18.dp, offsetY = 5.dp)
+                .onGloballyPositioned { coords -> headerTopY = coords.positionInWindow().y }
+                .clickable(onClick = onToggleExpand)
+        ) {
+            Box(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                ConstellationStarsCanvas(
+                    active = anyEnabled,
+                    performanceMode = performanceMode,
+                    accentColor = c.green,
+                    pulseTrigger = groupPulse,
+                    cardWindowTopY = headerTopY,
+                    modifier = Modifier.matchParentSize()
+                )
+                Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                Box(
+                    modifier = Modifier
+                        .padding(vertical = 14.dp)
+                        .width(3.5.dp)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(topEnd = 4.dp, bottomEnd = 4.dp))
+                        .background(if (anyEnabled) c.green else c.textMuted)
+                )
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 13.dp, end = 14.dp, top = 14.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(c.green.copy(alpha = 0.14f))
+                                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text("场景组 · ${members.size} 张", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = c.green)
+                                }
+                                Text(statusText, fontSize = 11.sp, color = if (anyEnabled) c.textSecondary else c.textMuted)
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    groupName,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = c.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Icon(
+                                    Icons.Default.KeyboardArrowDown,
+                                    contentDescription = if (expanded) "折叠" else "展开",
+                                    tint = c.textSecondary,
+                                    modifier = Modifier.size(18.dp).rotate(chevronRot)
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = anyEnabled,
+                            onCheckedChange = onMasterToggle,
+                            colors = SwitchDefaults.colors(checkedTrackColor = c.green, checkedThumbColor = Color.White)
+                        )
+                    }
+
+                    // Mini status pills for each child card
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        members.forEach { m ->
+                            val dotColor = if (m.enabled) colorForSource(m.sourceType) else c.textMuted
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = c.bg,
+                                border = BorderStroke(1.dp, c.border)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(dotColor))
+                                    Text(m.name, fontSize = 11.sp, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = c.border)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(if (expanded) "点击收起子卡片" else "点击展开子卡片", fontSize = 11.sp, color = c.textSecondary)
+                        Text("今日 $totalToday 次", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (anyEnabled) c.green else c.textMuted)
+                    }
+                }
+                }
+            }
+        }
+
+        // Style B Guided Tree Children with left vertical guide line
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min).padding(start = 12.dp)) {
+                Box(
+                    modifier = Modifier
+                        .width(2.dp)
+                        .fillMaxHeight()
+                        .clip(CircleShape)
+                        .background(c.green.copy(alpha = 0.28f))
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    members.forEach { m ->
+                        val accent = colorForSource(m.sourceType)
+                        val srcBadge = if (m.isScheduleCard()) "每 ${m.safeScheduleIntervalSeconds()} 秒" else m.sourceType.label
+                        val subSummary = m.nodes.take(3).joinToString(" → ") { it.label }.ifBlank { "未配置积木" }
+                        var childTopY by remember(m.id) { mutableFloatStateOf(0f) }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = if (m.enabled) c.card else c.cardDisabled,
+                            border = BorderStroke(1.dp, c.border),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .afarFloatingShadow(cornerRadius = 16.dp, blurRadius = 12.dp, offsetY = 3.dp)
+                                .onGloballyPositioned { coords -> childTopY = coords.positionInWindow().y }
+                                .combinedClickable(
+                                    onClick = { onClickMember(m) },
+                                    onLongClick = { onLongClickMember(m) }
+                                )
+                        ) {
+                            Box(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
+                                ConstellationStarsCanvas(
+                                    active = m.enabled,
+                                    performanceMode = performanceMode,
+                                    accentColor = accent,
+                                    pulseTrigger = pulseCounts[m.id] ?: 0,
+                                    cardWindowTopY = childTopY,
+                                    modifier = Modifier.matchParentSize()
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 13.dp, vertical = 11.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(CircleShape)
+                                                .background(accent.copy(alpha = 0.14f))
+                                                .padding(horizontal = 7.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(srcBadge, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = accent)
+                                        }
+                                        if (m.freePipeline) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(CircleShape)
+                                                    .background(c.purple.copy(alpha = 0.14f))
+                                                    .padding(horizontal = 7.dp, vertical = 1.dp)
+                                            ) {
+                                                Text("自由流水线", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = c.purple)
+                                            }
+                                        }
+                                        Text("#${m.ruleOrder}", fontSize = 10.sp, color = c.textMuted)
+                                    }
+                                    Text(
+                                        m.name,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = c.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        "$subSummary · 今日 ${m.todayCount} 次",
+                                        fontSize = 11.sp,
+                                        color = c.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Switch(
+                                    checked = m.enabled,
+                                    onCheckedChange = { on -> onToggleMember(m, on) },
+                                    colors = SwitchDefaults.colors(checkedTrackColor = accent, checkedThumbColor = Color.White)
+                                )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

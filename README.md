@@ -2,7 +2,7 @@
 
 # AfarMessage (彼信)
 
-**Turn Any Spare Android Phone Into a 24/7 Private Automation Hub & Message Relay**  
+**Turn Any Spare Android Phone Into a 24/7 Private Event Correlation Engine, Message Relay & Automation Hub**  
 **Android 7.0 ~ 16 (API 24+) · No Root Required · Pure JVM Zero Native Libs · 100% Local & Open Source**
 
 **English** | [简体中文](README_CN.md)
@@ -12,7 +12,7 @@
 [![Release](https://img.shields.io/github/v/release/Pearx1n/AfarMessage?color=158A5D&label=Download%20APK)](https://github.com/Pearx1n/AfarMessage/releases/latest)
 [![Wiki](https://img.shields.io/badge/Wiki-Full%20Docs-0A5236.svg)](https://github.com/Pearx1n/AfarMessage/wiki)
 
-[🚀 Download Latest APK](https://github.com/Pearx1n/AfarMessage/releases/latest) · [📖 Component Wiki](https://github.com/Pearx1n/AfarMessage/wiki) · [🐛 Report Issue](https://github.com/Pearx1n/AfarMessage/issues)
+[🚀 Download Latest APK (v2.1.0)](https://github.com/Pearx1n/AfarMessage/releases/latest) · [📖 Component Wiki](https://github.com/Pearx1n/AfarMessage/wiki) · [🤖 AI Control CLI & Skill](SKILL.md) · [🐛 Report Issue](https://github.com/Pearx1n/AfarMessage/issues)
 
 </div>
 
@@ -20,11 +20,11 @@
 
 ## ✨ Why AfarMessage?
 
-**AfarMessage** breathes new life into any idle Android phone (Android 7.0–16, 32-bit or 64-bit, **no Root required**), turning it into a rock-solid message relay, cross-app screen watcher, Wake-on-LAN controller, and scheduled JS runner — built with a clean 4-section visual card builder, tactile physics, and zero cloud dependencies.
+**AfarMessage** breathes new life into any idle Android phone (Android 7.0–16, 32-bit or 64-bit, **no Root required**), transforming it into a rock-solid stateful event correlation engine, message relay, cross-app screen watcher, Wake-on-LAN controller, and scheduled automation hub — with zero cloud dependencies and zero bundled keys.
 
 ---
 
-## 📱 v1.9.1 Screenshots (Demo Data Only)
+## 📱 Screenshots (Demo Data Only)
 
 <p align="center">
   <img src="docs/screenshots/home.png" width="185" alt="Home Screen" />
@@ -40,33 +40,37 @@
 
 ---
 
-## 🚀 Key Features
+## 🚀 Key Features (v2.1.0)
 
-### 1. 4-Section Visual Automation Builder
-Every card follows a clean top-to-bottom flow (**① Card Info → ② If (Triggers & Conditions) → ③ Transform Blocks → ④ Do Actions**) with free reordering inside each section, live step-by-step test diagnostics, and one-tap hit count reset:
-- **Multi-Source OR Triggers**: Combine `App Notifications`, `Full-Text Long Message Reader`, `SMS`, `Phone Calls`, and unified `Screen Watch` cards.
-- **Dual-SIM & 5 Call States**: Reads `SIM 1 / SIM 2` + carrier name (`{{sim}}`); distinguishes `Incoming Ring`, `Missed`, `Answered`, `Outgoing`, and `Ended` (`{{call_type}}`).
-- **Full Logic & Time Controls**: `ALL (AND)` / `ANY (OR)`, `Partial / Exact / Not / Ignore` with `*wildcard*` & `/regex/`, `A AND (B OR/AND C)`, field deduplication, **Time Window Filter** (cross-midnight supported), and **Delay Action** (1–3600s).
-- **Rich Text Processing**: Insert text at start / **middle (after anchor)** / end (with `{{battery}}`, `{{signal}}`), regex extract & replace, split-by-delimiter newline, field extraction, template assembly, secondary post-extract filter, and Rhino JS transform.
-- **Multi-Action Execution**: Push to multiple channels in parallel, trigger **Wake-on-LAN** remotely via chat command, or silently log/discard.
+### 1. Guided 4-Section Builder, Free Pipeline Mode & Tree Card Groups
+- **Beginner-Friendly 4-Section Flow**: **① Card Info → ② If (Triggers & Conditions) → ③ Transform Blocks → ④ Do Actions**, with free in-section reordering, live step-by-step test diagnostics, and plain-language test summaries.
+- **Advanced Free Pipeline Mode**: Toggle on per card to lift section boundaries and freely interleave conditions, transforms, delays, app launches, and notifications in any order.
+- **Guided Tree Card Groups**: Assign multiple collaborating cards to the same `groupName` to collapse them into a single scenario card on the Home screen with a **one-tap master toggle**, status summary pills, and expandable left-guided child cards.
+- **6 Trigger Sources**: `App Notifications`, `Full-Text Long Message Reader` (multi-bubble capture + hash dedup), `SMS`, `Phone Calls` (5 call states + dual-SIM `{{sim}}`), `Screen Watch`, and **`Scheduled Cycle`** (`5s–24h` interval, mutex-protected against screen-switch collisions).
+- **System Scheduling Blocks**: Built-in `User Idle Guard`, `Foreground App Check`, `Launch / Switch App`, `Go Home`, `Delay (1–3600s)`, and `Wake-on-LAN`.
 
-### 2. 11 Push Channels + Per-Channel Proxy Routing
+### 2. Stateful Cross-Message Correlation & Bitwise IP/CIDR Engine
+- **Cross-Message Correlation (`AGGREGATE_CORRELATE`)**: Powered by a persistent TTL `StateStore` (in-memory `ConcurrentHashMap` + debounced atomic JSON persistence + 500-bucket LRU cap + per-key `Mutex`), supporting:
+  - `VALUE_DIFF`: Order-independent multi-source diff detection;
+  - `MIN_SOURCES`: Quorum confirmation across multiple sources within a time window;
+  - `VALUE_CHANGE`: State-transition detection that silences duplicate unchanged reports.
+- **Native Bitwise IP / CIDR Filter (`FILTER_IP_CIDR`)**: Exact bitwise matching for IPv4 (`/0`–`/32`), IPv4 ranges, IPv6 (`/0`–`/128`), and subnet overlap with comment stripping and out-of-range mask validation.
+- **3-State Flow Control**: `PASS`, `HOLD` (buffered waiting for correlation), and `DROP`.
+
+### 3. 11 Push Channels, Active-Standby Failover & Proxy Routing
 - **11 Built-in Platforms**: **ntfy** (self-hosted / token / priority / tags / click URL), **Gotify**, **Telegram Bot**, **Bark**, **SMTP Email** (unlimited recipients), **DingTalk** (HMAC-SHA256), **Feishu**, **WeCom Bot**, **PushPlus**, **ServerChan**, and **Custom HTTP Webhook**.
-- **Flexible Proxy Routing**: Global **HTTP / SOCKS5** proxy with a **one-tap Drawer toggle**, plus per-channel override (**Follow Global / Direct / Custom Proxy**).
-- **Offline Retry Queue (SQLite)**: Network/5xx failures automatically retry with exponential backoff (`30s → 2m → 10m → 30m`, up to 5 attempts) and flush immediately upon reconnect.
+- **Active-Standby Failover & Silent Probing**: Switch any output node between `BROADCAST` and `ACTIVE_STANDBY` primary/standby routing. Automatically degrades to standby on single-channel failures (while routing full-device offline events directly to the SQLite retry queue) and auto-recovers via silent background `LIGHT_PING` probes.
+- **Per-Channel Proxy Routing**: Global **HTTP / SOCKS5** proxy with a one-tap Drawer toggle plus per-channel override (`Follow Global / Direct / Custom Proxy`).
 
-### 3. Built-in Automation Toolbox & 24/7 Reliability
-- **Unified Screen Watch Cards**: Floating ROI box picker on any target app; monitors **pixel diff % (Android 11+ zero-popup)**, **dominant color**, **text/numbers**, and **position** with in-memory baseline.
-- **Wake-on-LAN & LAN Scanner**: Concurrent `/24` subnet scan with UDP 137 NetBIOS MAC discovery (works on Android 11+), Magic Packet wake, and Ping check.
-- **Scheduled Rhino JS Scripts**: Pure-JVM Mozilla Rhino engine with HTTP headers, 20s infinite-loop fuse (`E6002`), and random jitter scheduling.
-- **Embedded LAN Web Studio**: Manage rules, channels, scripts, WoL, and logs from any desktop browser on the same Wi-Fi.
-- **Watchdog, DND & Diagnostics**: Delayed disconnect verification + **recovery alerts**, 3-mode DND (`Queue / Silent / Log-Only`) with urgent bypass, Daily/Weekly/Monthly reports, `E1xxx–E8xxx` error codes, sanitized `.log` export, `.afarc`/`.afarm` backup, bidirectional DSL, rubber-band overscroll physics, and dynamic launcher label (`AfarMessage` ↔ `彼信`).
+### 4. AI Control Plane, `afar` CLI & Refined UI
+- **Standardized AI / CLI Control Plane**: UTF-8 REST Control API on port `8899` (`/api/schema`, `/api/status`, `/api/flows/save`, `/api/flows/test-batch`, `/api/state/clear`, `/api/channels/{id}/probe`) with Bearer Token auth and automatic secret redaction (`"***"` sentinel preservation); ships with `cli/afar.py`, `cli/afar.mjs` (LAN & `--adb` USB tunnel), and `SKILL.md`.
+- **Toolbox & 24/7 Watchdog**: Unified Screen Watch cards (pixel diff %, color, text, position), LAN `/24` scanner with NetBIOS MAC discovery & WoL, Pure-JVM Rhino JS scripts, non-intrusive foreground-occupy & ANR recovery keep-alive, semantic version update checks, floating porcelain card UI with breathing micro-star constellation rhythm (auto-disabled in Performance Mode / Reduce Motion), and dynamic launcher label (`AfarMessage` ↔ `彼信`).
 
 ---
 
 ## 📦 Download & Build
 
-- **Direct APK Download**: [GitHub Releases](https://github.com/Pearx1n/AfarMessage/releases/latest)
+- **Direct APK Download**: [GitHub Releases (v2.1.0)](https://github.com/Pearx1n/AfarMessage/releases/latest)
 - **Build from Source** (JDK 17 + Android SDK 35 + Gradle 8.10.2):
 
 ```bash

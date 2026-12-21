@@ -123,6 +123,40 @@ class KeepAliveService : Service() {
                 delay(waitSec * 1000L)
             }
         }
+
+        // Unified Schedule-triggered cards loop (1s tick, mutex-protected against fullText & peer schedule cards)
+        scope.launch {
+            delay(8_000L)
+            val lastRunMap = java.util.concurrent.ConcurrentHashMap<String, Long>()
+            while (isActive) {
+                val scheduledFlows = ConfigRepository.config.value.flows
+                    .filter { it.enabled && it.isScheduleCard() }
+                    .sortedBy { it.ruleOrder }
+                if (scheduledFlows.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    for (flow in scheduledFlows) {
+                        val intervalMs = flow.safeScheduleIntervalSeconds() * 1000L
+                        val lastAt = lastRunMap[flow.id] ?: 0L
+                        if (now - lastAt < intervalMs) continue
+                        if (com.afarmessage.app.engine.AutomationLocks.fullTextMutex.isLocked) continue
+                        lastRunMap[flow.id] = now
+                        runCatching {
+                            com.afarmessage.app.engine.AutomationLocks.fullTextMutex.withLock {
+                                val msg = com.afarmessage.app.model.IncomingMessage(
+                                    sourceType = com.afarmessage.app.model.SourceType.SCHEDULE,
+                                    appName = "定时触发",
+                                    packageName = packageName,
+                                    title = flow.name,
+                                    body = "定时循环触发（每 ${flow.safeScheduleIntervalSeconds()} 秒）"
+                                )
+                                com.afarmessage.app.engine.DagExecutor.dispatchSingleFlow(flow, msg)
+                            }
+                        }
+                    }
+                }
+                delay(1_000L)
+            }
+        }
     }
 
     private suspend fun runTargetAppKeepAliveCheck(ka: com.afarmessage.app.model.TargetAppKeepAliveConfig) {

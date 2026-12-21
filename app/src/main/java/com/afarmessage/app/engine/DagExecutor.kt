@@ -676,6 +676,50 @@ object DagExecutor {
                         traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "JS 执行完成"))
                     }
 
+                    NodeType.FILTER_USER_IDLE -> {
+                        val idleSec = (node.params["idleSeconds"]?.toIntOrNull() ?: 20).coerceIn(3, 600)
+                        val a11y = com.afarmessage.app.service.AfarAccessibilityService.instance
+                        if (dryRun) {
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "试跑放行：人工空闲保护（≥${idleSec}秒）"))
+                        } else if (a11y == null) {
+                            passed = false
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", currentText, "", "无障碍服务未开启，跳过本轮"))
+                            break
+                        } else {
+                            val elapsedSec = (System.currentTimeMillis() - a11y.lastUserInteractionAt) / 1000L
+                            if (elapsedSec < idleSec) {
+                                passed = false
+                                traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", currentText, "", "最近 ${elapsedSec}秒 有人工操作（小于 ${idleSec}秒），跳过防打扰"))
+                                break
+                            }
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "空闲已满 ${elapsedSec}秒，允许执行"))
+                        }
+                    }
+
+                    NodeType.FILTER_FOREGROUND_APP -> {
+                        val matchMode = (node.params["matchMode"] ?: "NOT_EQUALS").uppercase()
+                        val targetPkg = node.params["packageName"].orEmpty().trim().ifBlank { AfarMessageApp.instance.packageName }
+                        val a11y = com.afarmessage.app.service.AfarAccessibilityService.instance
+                        val fgPkg = a11y?.currentForegroundPackage().orEmpty()
+                        if (dryRun) {
+                            val desc = if (matchMode == "EQUALS") "当前前台 = $targetPkg" else "当前前台 ≠ $targetPkg"
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "试跑放行：前台判断（$desc，当前: ${fgPkg.ifBlank { "未知" }}）"))
+                        } else if (a11y == null) {
+                            passed = false
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", currentText, "", "无障碍服务未开启，无法判断前台应用"))
+                            break
+                        } else {
+                            val isEq = fgPkg.equals(targetPkg, ignoreCase = true)
+                            val ok = if (matchMode == "EQUALS") isEq else !isEq
+                            if (!ok) {
+                                passed = false
+                                traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", currentText, "", "前台应用为 $fgPkg，未命中条件"))
+                                break
+                            }
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "前台判断命中（当前: ${fgPkg.ifBlank { "桌面" }}）"))
+                        }
+                    }
+
                     NodeType.ACTION_DELAY -> {
                         val sec = (node.params["seconds"]?.toIntOrNull() ?: 5).coerceIn(1, 3600)
                         if (dryRun) {
@@ -683,6 +727,40 @@ object DagExecutor {
                         } else {
                             kotlinx.coroutines.delay(sec * 1000L)
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "已延迟 ${sec} 秒继续执行"))
+                        }
+                    }
+
+                    NodeType.ACTION_LAUNCH_APP -> {
+                        val targetPkg = node.params["packageName"].orEmpty().trim().ifBlank { AfarMessageApp.instance.packageName }
+                        val skipIfFg = node.params["skipIfForeground"] != "false"
+                        val a11y = com.afarmessage.app.service.AfarAccessibilityService.instance
+                        val fgPkg = a11y?.currentForegroundPackage().orEmpty()
+                        if (dryRun) {
+                            sentChannels.add("切换:$targetPkg")
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "试跑动作：启动 / 切换应用 → $targetPkg"))
+                        } else if (skipIfFg && fgPkg.equals(targetPkg, ignoreCase = true)) {
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "$targetPkg 已在前台，跳过重复启动"))
+                        } else {
+                            val ctx = AfarMessageApp.instance
+                            val launchIntent = ctx.packageManager.getLaunchIntentForPackage(targetPkg)?.apply {
+                                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                            } ?: throw IllegalStateException("未找到应用：$targetPkg")
+                            ctx.startActivity(launchIntent)
+                            sentChannels.add("切换:$targetPkg")
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "已启动 / 切换至 $targetPkg"))
+                        }
+                    }
+
+                    NodeType.ACTION_GO_HOME -> {
+                        if (dryRun) {
+                            sentChannels.add("返回桌面")
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "试跑动作：返回桌面"))
+                        } else {
+                            val a11y = com.afarmessage.app.service.AfarAccessibilityService.instance
+                                ?: throw IllegalStateException("返回桌面需要开启无障碍权限")
+                            a11y.performHome()
+                            sentChannels.add("返回桌面")
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "已执行返回桌面"))
                         }
                     }
 
