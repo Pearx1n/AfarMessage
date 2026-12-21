@@ -738,6 +738,10 @@ object DagExecutor {
                         if (dryRun) {
                             sentChannels.add("切换:$targetPkg")
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "试跑动作：启动 / 切换应用 → $targetPkg"))
+                        } else if (AutomationLocks.isEditingCard) {
+                            passed = false
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", currentText, "", "正在卡片编辑页，暂停应用切换"))
+                            break
                         } else if (skipIfFg && fgPkg.equals(targetPkg, ignoreCase = true)) {
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "$targetPkg 已在前台，跳过重复启动"))
                         } else {
@@ -746,6 +750,7 @@ object DagExecutor {
                                 addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
                             } ?: throw IllegalStateException("未找到应用：$targetPkg")
                             ctx.startActivity(launchIntent)
+                            AutomationLocks.lastAppSwitchAt = System.currentTimeMillis()
                             sentChannels.add("切换:$targetPkg")
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "已启动 / 切换至 $targetPkg"))
                         }
@@ -755,10 +760,15 @@ object DagExecutor {
                         if (dryRun) {
                             sentChannels.add("返回桌面")
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "试跑动作：返回桌面"))
+                        } else if (AutomationLocks.isEditingCard) {
+                            passed = false
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", currentText, "", "正在卡片编辑页，暂停返回桌面"))
+                            break
                         } else {
                             val a11y = com.afarmessage.app.service.AfarAccessibilityService.instance
                                 ?: throw IllegalStateException("返回桌面需要开启无障碍权限")
                             a11y.performHome()
+                            AutomationLocks.lastAppSwitchAt = System.currentTimeMillis()
                             sentChannels.add("返回桌面")
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "已执行返回桌面"))
                         }

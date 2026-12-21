@@ -138,10 +138,17 @@ class KeepAliveService : Service() {
                         val intervalMs = flow.safeScheduleIntervalSeconds() * 1000L
                         val lastAt = lastRunMap[flow.id] ?: 0L
                         if (now - lastAt < intervalMs) continue
+                        val switchesApp = flow.nodes.any {
+                            it.type == com.afarmessage.app.model.NodeType.ACTION_LAUNCH_APP ||
+                                it.type == com.afarmessage.app.model.NodeType.ACTION_GO_HOME
+                        }
+                        if (switchesApp && com.afarmessage.app.engine.AutomationLocks.isEditingCard) continue
+                        if (switchesApp && (now - com.afarmessage.app.engine.AutomationLocks.lastAppSwitchAt < com.afarmessage.app.engine.AutomationLocks.APP_SWITCH_COOLDOWN_MS)) continue
                         if (com.afarmessage.app.engine.AutomationLocks.fullTextMutex.isLocked) continue
                         lastRunMap[flow.id] = now
                         runCatching {
                             com.afarmessage.app.engine.AutomationLocks.fullTextMutex.withLock {
+                                if (switchesApp && com.afarmessage.app.engine.AutomationLocks.isEditingCard) return@withLock
                                 val msg = com.afarmessage.app.model.IncomingMessage(
                                     sourceType = com.afarmessage.app.model.SourceType.SCHEDULE,
                                     appName = "定时触发",
@@ -152,6 +159,8 @@ class KeepAliveService : Service() {
                                 com.afarmessage.app.engine.DagExecutor.dispatchSingleFlow(flow, msg)
                             }
                         }
+                        lastRunMap[flow.id] = System.currentTimeMillis()
+                        if (switchesApp) break // Run at most one app-switching schedule card per tick to prevent overlap
                     }
                 }
                 delay(1_000L)
@@ -160,6 +169,8 @@ class KeepAliveService : Service() {
     }
 
     private suspend fun runTargetAppKeepAliveCheck(ka: com.afarmessage.app.model.TargetAppKeepAliveConfig) {
+        if (com.afarmessage.app.engine.AutomationLocks.isEditingCard) return
+        if (System.currentTimeMillis() - com.afarmessage.app.engine.AutomationLocks.lastAppSwitchAt < com.afarmessage.app.engine.AutomationLocks.APP_SWITCH_COOLDOWN_MS) return
         if (com.afarmessage.app.engine.AutomationLocks.fullTextMutex.isLocked) return
         com.afarmessage.app.engine.AutomationLocks.fullTextMutex.withLock {
             val a11y = AfarAccessibilityService.instance ?: return

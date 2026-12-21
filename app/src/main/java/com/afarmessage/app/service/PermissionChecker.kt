@@ -111,6 +111,27 @@ object PermissionChecker {
             )
         )
 
+        // 3c. Background Activity Start / Popup permission (MIUI OP 10021 / Android 10+ Overlay)
+        val needsBgPopup = cfg.flows.any { f ->
+            f.enabled && f.nodes.any { it.type == com.afarmessage.app.model.NodeType.ACTION_LAUNCH_APP }
+        }
+        val miuiBgPopup = queryMiuiOpState(context, 10021)
+        val bgPopupOk = miuiBgPopup ?: Settings.canDrawOverlays(context)
+        list.add(
+            PermissionStatusItem(
+                key = "bg_popup",
+                title = "后台弹出界面 (${if (miuiBgPopup != null) "MIUI/HyperOS" else "悬浮窗"})",
+                subtitle = "允许从后台自动切回彼信或唤醒目标 App",
+                granted = bgPopupOk,
+                required = needsBgPopup,
+                statusText = when (miuiBgPopup) {
+                    true -> "已允许后台弹出界面 (系统自动识别)"
+                    false -> "未允许（点击前往开启「后台弹出界面」）"
+                    null -> if (bgPopupOk) "已允许悬浮窗/后台切屏" else "未允许（按需开启）"
+                }
+            )
+        )
+
         // 4. SMS & Phone permissions (optional)
         val smsOk = ContextCompat.checkSelfPermission(context, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
         list.add(
@@ -171,7 +192,10 @@ object PermissionChecker {
     }
 
     /** Real-time MIUI/HyperOS AutoStart detection via AppOpsManager.checkOpNoThrow(10008) */
-    private fun queryMiuiAutoStartState(context: Context): Boolean? {
+    private fun queryMiuiAutoStartState(context: Context): Boolean? = queryMiuiOpState(context, 10008)
+
+    /** Generic real-time MIUI/HyperOS AppOps check (10008 = AutoStart, 10021 = Background Start Activity) */
+    private fun queryMiuiOpState(context: Context, opCode: Int): Boolean? {
         val brand = Build.MANUFACTURER.lowercase()
         if (!brand.contains("xiaomi") && !brand.contains("redmi") && !brand.contains("poco")) return null
         return runCatching {
@@ -182,7 +206,7 @@ object PermissionChecker {
                 Int::class.javaPrimitiveType,
                 String::class.java
             )
-            val result = method.invoke(appOps, 10008, android.os.Process.myUid(), context.packageName) as Int
+            val result = method.invoke(appOps, opCode, android.os.Process.myUid(), context.packageName) as Int
             result == android.app.AppOpsManager.MODE_ALLOWED
         }.getOrNull()
     }
@@ -197,6 +221,10 @@ object PermissionChecker {
     fun openPermissionPage(context: Context, key: String) {
         if (key == "autostart") {
             openVendorAutoStart(context)
+            return
+        }
+        if (key == "bg_popup") {
+            openBgPopupSettings(context)
             return
         }
         val intent = when (key) {
@@ -225,6 +253,23 @@ object PermissionChecker {
                 })
             }
         }
+    }
+
+    fun openBgPopupSettings(context: Context) {
+        val brand = Build.MANUFACTURER.lowercase()
+        if (brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")) {
+            val miuiIntent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                setClassName("com.miui.securitycenter", "com.miui.permcenter.permissions.PermissionsEditorActivity")
+                putExtra("extra_pkgname", context.packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(miuiIntent); true }.getOrDefault(false)) return
+        }
+        val overlayIntent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(overlayIntent); true }.getOrDefault(false)) return
+        openPermissionPage(context, "app_details")
     }
 
     fun openVendorAutoStart(context: Context) {

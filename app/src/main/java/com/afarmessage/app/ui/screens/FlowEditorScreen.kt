@@ -82,6 +82,11 @@ fun FlowEditorScreen(
 ) {
     val ctx = LocalContext.current
     val c = LocalEnteColors.current
+    // Pause background app-switching while the user is editing a card so the editor is never interrupted!
+    DisposableEffect(Unit) {
+        com.afarmessage.app.engine.AutomationLocks.isEditingCard = true
+        onDispose { com.afarmessage.app.engine.AutomationLocks.isEditingCard = false }
+    }
     // Precision subscription: ignore unrelated background changes (todayCount, channelSendCounts, screenWatches)
     // so typing in FlowEditorScreen is NEVER interrupted by background recompositions!
     val refFlow = remember {
@@ -509,11 +514,29 @@ fun FlowEditorScreen(
                         }
                         Surface(shape = RoundedCornerShape(10.dp), color = c.bg, border = BorderStroke(1.dp, c.blue.copy(alpha = 0.35f))) {
                             Text(
-                                "提示：多个定时卡片自动共享互斥锁，不会互相抢屏；使用「启动/切换应用」建议同时开启无障碍与后台弹出界面权限。",
+                                "提示：多个定时卡片自动共享互斥锁与 5 秒错峰冷却，且编辑卡片期间不会切走页面；使用「启动/切换应用」请开启无障碍与「后台弹出界面」权限。",
                                 fontSize = 11.sp,
                                 color = c.textSecondary,
                                 modifier = Modifier.padding(10.dp)
                             )
+                        }
+                        val overlapNames = remember(draft.id, draft.nodes) {
+                            val mySwitches = draft.nodes.any { it.type == NodeType.ACTION_LAUNCH_APP || it.type == NodeType.ACTION_GO_HOME }
+                            if (!mySwitches) emptyList()
+                            else ConfigRepository.config.value.flows.filter { other ->
+                                other.id != draft.id && other.enabled && other.isScheduleCard() &&
+                                    other.nodes.any { it.type == NodeType.ACTION_LAUNCH_APP || it.type == NodeType.ACTION_GO_HOME }
+                            }.map { "#${it.ruleOrder} ${it.name} (${it.safeScheduleIntervalSeconds()}秒)" }
+                        }
+                        if (overlapNames.isNotEmpty()) {
+                            Surface(shape = RoundedCornerShape(10.dp), color = c.bg, border = BorderStroke(1.dp, c.amber.copy(alpha = 0.55f))) {
+                                Text(
+                                    "⚠ 检测到重叠后台调度：当前还有 ${overlapNames.joinToString("、")} 也在定时切换应用。运行期已自动排队错峰（间隔 ≥5 秒），如无需重复切屏可适当拉大间隔或合并。",
+                                    fontSize = 11.sp,
+                                    color = c.amber,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
                         }
                     }
 
