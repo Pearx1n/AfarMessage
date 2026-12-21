@@ -1207,7 +1207,7 @@ fun FlowEditorScreen(
         )
     }
 
-    // Test-Before-Save Dialog
+    // Test-Before-Save Dialog (supports both safe dry-run AND real push delivery!)
     if (showTestDialog) {
         var sample by remember {
             mutableStateOf(
@@ -1218,10 +1218,12 @@ fun FlowEditorScreen(
 时间：2026-01-01 09:30:00"""
             )
         }
+        var sendRealPush by remember { mutableStateOf(false) }
+        var runningReal by remember { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { showTestDialog = false },
             containerColor = c.card,
-            title = { Text("测试卡片效果（模拟试跑）", color = c.textPrimary, fontSize = 16.sp) },
+            title = { Text(if (sendRealPush) "测试卡片效果（真实触发推送）" else "测试卡片效果（模拟试跑）", color = c.textPrimary, fontSize = 16.sp) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -1249,8 +1251,26 @@ fun FlowEditorScreen(
                         value = sample,
                         onValueChange = { sample = it },
                         label = { Text("粘贴一条真实消息或直接修改样本") },
-                        modifier = Modifier.fillMaxWidth().height(145.dp)
+                        modifier = Modifier.fillMaxWidth().height(135.dp)
                     )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = c.bg,
+                        border = BorderStroke(1.dp, if (sendRealPush) c.green.copy(alpha = 0.45f) else c.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("匹配通过时真实触发推送", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                                Text("开启后将真实发往绑定通道，方便直接看实际效果", fontSize = 10.sp, color = c.textSecondary)
+                            }
+                            Switch(checked = sendRealPush, onCheckedChange = { sendRealPush = it })
+                        }
+                    }
                     lastRunResult?.let { r ->
                         val failedStep = r.traces.firstOrNull { it.status == "DROP" || it.status == "ERROR" }
                         val holdStep = r.traces.firstOrNull { it.status == "HOLD" }
@@ -1258,7 +1278,7 @@ fun FlowEditorScreen(
                             r.passed -> Triple(
                                 c.green.copy(alpha = 0.12f),
                                 c.green,
-                                "🟢 测试通过！这条消息将会发送到：${r.sentChannels.joinToString("、").ifBlank { "执行完成" }}\n\n推送预览：${r.finalTitle}\n${r.finalBody.take(140)}"
+                                "${if (sendRealPush) "🚀 真实推送已触发！" else "🟢 模拟测试通过！"}目标：${r.sentChannels.joinToString("、").ifBlank { "执行完成" }}\n\n推送预览：${r.finalTitle}\n${r.finalBody.take(140)}"
                             )
                             r.held -> Triple(
                                 Color(0xFFF59E0B).copy(alpha = 0.12f),
@@ -1283,23 +1303,38 @@ fun FlowEditorScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    scope.launch {
-                        val r = DagExecutor.execute(
-                            draft,
-                            IncomingMessage(
-                                sourceType = draft.sourceType,
-                                appName = "测试应用",
-                                sender = "测试发信人",
-                                title = sample.lines().firstOrNull().orEmpty(),
-                                body = sample
-                            ),
-                            dryRun = true
-                        )
-                        lastRunResult = r
-                        if (r.passed) testPassed = true
+                TextButton(
+                    enabled = !runningReal,
+                    onClick = {
+                        runningReal = true
+                        scope.launch {
+                            val r = DagExecutor.execute(
+                                draft,
+                                IncomingMessage(
+                                    sourceType = draft.sourceType,
+                                    appName = "测试应用",
+                                    sender = "测试发信人",
+                                    title = sample.lines().firstOrNull().orEmpty(),
+                                    body = sample
+                                ),
+                                dryRun = !sendRealPush
+                            )
+                            lastRunResult = r
+                            if (r.passed) testPassed = true
+                            runningReal = false
+                        }
                     }
-                }) { Text("▶ 运行测试", color = c.green) }
+                ) {
+                    Text(
+                        when {
+                            runningReal -> "执行中..."
+                            sendRealPush -> "🚀 真实试跑并推送"
+                            else -> "▶ 模拟运行测试"
+                        },
+                        color = c.green,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             },
             dismissButton = {
                 TextButton(onClick = { showTestDialog = false }) { Text("返回编排") }
@@ -1411,12 +1446,57 @@ private fun Section1CardInfo(
                 }
             }
         }
+        // Visible Priority Stepper right inside Section ① (no longer hidden in Advanced!)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedTextField(
+                value = orderText,
+                onValueChange = { v ->
+                    val digits = v.filter { it.isDigit() }
+                    orderText = digits
+                    val num = digits.toIntOrNull()
+                    if (num != null && num >= 1) onOrderChange(num)
+                },
+                label = { Text("优先级 #（越小越先检查）", fontSize = 11.sp) },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = {
+                    val next = ((orderText.toIntOrNull() ?: initialRuleOrder) - 5).coerceAtLeast(1)
+                    orderText = next.toString()
+                    onOrderChange(next)
+                },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.height(40.dp)
+            ) { Text("-5", fontSize = 12.sp) }
+            OutlinedButton(
+                onClick = {
+                    val next = (orderText.toIntOrNull() ?: initialRuleOrder) + 5
+                    orderText = next.toString()
+                    onOrderChange(next)
+                },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.height(40.dp)
+            ) { Text("+5", fontSize = 12.sp) }
+            FilterChip(
+                selected = orderText == "1",
+                onClick = {
+                    orderText = "1"
+                    onOrderChange(1)
+                },
+                label = { Text("置顶", fontSize = 11.sp) }
+            )
+        }
         TextButton(
             onClick = { showCardAdv = !showCardAdv },
             contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
         ) {
             Text(
-                if (showCardAdv) "收起进阶选项 ▴" else "⚙ 展开进阶选项（自由流水线 / 优先级 #${initialRuleOrder} / 级联）▾",
+                if (showCardAdv) "收起进阶选项 ▴" else "⚙ 展开进阶选项（自由流水线 / 级联 / 免打扰）▾",
                 fontSize = 11.sp,
                 color = c.textSecondary
             )
@@ -1437,18 +1517,6 @@ private fun Section1CardInfo(
                 }
                 Switch(checked = freePipeline, onCheckedChange = onFreePipelineChange)
             }
-            OutlinedTextField(
-                value = orderText,
-                onValueChange = { v ->
-                    val digits = v.filter { it.isDigit() }
-                    orderText = digits
-                    val num = digits.toIntOrNull()
-                    if (num != null && num >= 1) onOrderChange(num)
-                },
-                label = { Text("优先级 #（数字越小越先检查）", fontSize = 12.sp) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1736,7 +1804,7 @@ private fun NodeParamEditDialogV2(
         title = { Text("配置 · ${node.type.label}", color = c.textPrimary, fontSize = 16.sp) },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("积木显示名称") }, singleLine = true)
+                OutlinedTextField(value = label, onValueChange = { label = it }, label = { Text("积木显示名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 when (node.type) {
                     NodeType.FILTER_TAGS -> {
                         val action = (p["matchAction"] ?: if (p["expr"] != null || (p["any"].isNullOrBlank() && p["all"].isNullOrBlank() && p["not"].isNullOrBlank())) "PARTIAL" else "LEGACY").uppercase()
@@ -1781,28 +1849,29 @@ private fun NodeParamEditDialogV2(
                                 value = p["expr"].orEmpty(),
                                 onValueChange = { p["expr"] = it },
                                 label = { Text("匹配词 / *通配符* / /正则/ (逗号分隔)") },
-                                singleLine = true
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
                             )
                         } else {
                             // Legacy compatibility for older cards using any/all/not
-                            OutlinedTextField(value = p["any"].orEmpty(), onValueChange = { p["any"] = it }, label = { Text("包含任意词即放行 (OR)") }, singleLine = true)
-                            OutlinedTextField(value = p["all"].orEmpty(), onValueChange = { p["all"] = it }, label = { Text("必须全部包含 (AND)") }, singleLine = true)
-                            OutlinedTextField(value = p["not"].orEmpty(), onValueChange = { p["not"] = it }, label = { Text("排除词 (NOT)") }, singleLine = true)
+                            OutlinedTextField(value = p["any"].orEmpty(), onValueChange = { p["any"] = it }, label = { Text("包含任意词即放行 (OR)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(value = p["all"].orEmpty(), onValueChange = { p["all"] = it }, label = { Text("必须全部包含 (AND)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(value = p["not"].orEmpty(), onValueChange = { p["not"] = it }, label = { Text("排除词 (NOT)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         }
                     }
                     NodeType.FILTER_LOGIC -> {
                         Text("支持 A 且 (B 或 C) 与 A 且 (B 且 C)，支持通配符 *6a22* 或 /正则/：", fontSize = 11.sp, color = c.green)
-                        OutlinedTextField(value = p["mustA"].orEmpty(), onValueChange = { p["mustA"] = it }, label = { Text("主条件 A (必须满足)") }, singleLine = true)
+                        OutlinedTextField(value = p["mustA"].orEmpty(), onValueChange = { p["mustA"] = it }, label = { Text("主条件 A (必须满足)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val mode = (p["mode"] ?: "OR").uppercase()
                             FilterChip(selected = mode == "OR", onClick = { p["mode"] = "OR" }, label = { Text("B 或 C (OR)", fontSize = 11.sp) })
                             FilterChip(selected = mode == "AND", onClick = { p["mode"] = "AND" }, label = { Text("B 且 C (AND)", fontSize = 11.sp) })
                         }
-                        OutlinedTextField(value = p["condB"].orEmpty(), onValueChange = { p["condB"] = it }, label = { Text("条件 B") }, singleLine = true)
-                        OutlinedTextField(value = p["condC"].orEmpty(), onValueChange = { p["condC"] = it }, label = { Text("条件 C") }, singleLine = true)
+                        OutlinedTextField(value = p["condB"].orEmpty(), onValueChange = { p["condB"] = it }, label = { Text("条件 B") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = p["condC"].orEmpty(), onValueChange = { p["condC"] = it }, label = { Text("条件 C") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                     NodeType.FILTER_REGEX -> {
-                        OutlinedTextField(value = p["pattern"].orEmpty(), onValueChange = { p["pattern"] = it }, label = { Text("正则表达式 (如 /demo-\\w+/i)") }, singleLine = true)
+                        OutlinedTextField(value = p["pattern"].orEmpty(), onValueChange = { p["pattern"] = it }, label = { Text("正则表达式 (如 /demo-\\w+/i)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("反向匹配 (不命中正则才放行)", fontSize = 12.sp, color = c.textPrimary)
                             Switch(checked = p["invert"] == "true", onCheckedChange = { p["invert"] = it.toString() })
@@ -1935,6 +2004,11 @@ private fun NodeParamEditDialogV2(
                     }
                     NodeType.FILTER_TIME_WINDOW -> {
                         val mode = (p["mode"] ?: "ALLOW").uppercase()
+                        val selectedDays = (p["days"] ?: "1,2,3,4,5,6,7")
+                            .split(",").mapNotNull { it.trim().toIntOrNull() }.filter { it in 1..7 }.toSet()
+                        fun updateDays(next: Set<Int>) {
+                            p["days"] = next.sorted().joinToString(",")
+                        }
                         Text("支持跨午夜时段（如 22:00 至 07:00）：", fontSize = 11.sp, color = c.green)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilterChip(selected = mode == "ALLOW", onClick = { p["mode"] = "ALLOW" }, label = { Text("仅时段内放行", fontSize = 11.sp) })
@@ -1944,11 +2018,29 @@ private fun NodeParamEditDialogV2(
                             OutlinedTextField(value = p["start"] ?: "08:00", onValueChange = { p["start"] = it }, label = { Text("开始 (HH:mm)") }, singleLine = true, modifier = Modifier.weight(1f))
                             OutlinedTextField(value = p["end"] ?: "22:00", onValueChange = { p["end"] = it }, label = { Text("结束 (HH:mm)") }, singleLine = true, modifier = Modifier.weight(1f))
                         }
-                        OutlinedTextField(value = p["days"] ?: "1,2,3,4,5,6,7", onValueChange = { p["days"] = it }, label = { Text("生效星期 (1=周一..7=周日)") }, singleLine = true)
+                        Text("生效星期（快捷选择）：", fontSize = 11.sp, color = c.textSecondary)
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            val allSet = setOf(1, 2, 3, 4, 5, 6, 7)
+                            val workSet = setOf(1, 2, 3, 4, 5)
+                            val restSet = setOf(6, 7)
+                            FilterChip(selected = selectedDays == allSet, onClick = { updateDays(allSet) }, label = { Text("每天", fontSize = 11.sp) })
+                            FilterChip(selected = selectedDays == workSet, onClick = { updateDays(workSet) }, label = { Text("工作日 (一~五)", fontSize = 11.sp) })
+                            FilterChip(selected = selectedDays == restSet, onClick = { updateDays(restSet) }, label = { Text("休息日 (六~日)", fontSize = 11.sp) })
+                        }
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            listOf(1 to "周一", 2 to "周二", 3 to "周三", 4 to "周四", 5 to "周五", 6 to "周六", 7 to "周日").forEach { (d, lbl) ->
+                                val on = d in selectedDays
+                                FilterChip(
+                                    selected = on,
+                                    onClick = { updateDays(if (on) selectedDays - d else selectedDays + d) },
+                                    label = { Text(lbl, fontSize = 11.sp) }
+                                )
+                            }
+                        }
                     }
                     NodeType.FILTER_DEDUP -> {
                         Text("防止短时间内重复推送相同内容：", fontSize = 11.sp, color = c.textSecondary)
-                        OutlinedTextField(value = p["dedupField"].orEmpty(), onValueChange = { p["dedupField"] = it }, label = { Text("去重依据字段 (留空=正文，填 title 或 msg_no)") }, singleLine = true)
+                        OutlinedTextField(value = p["dedupField"].orEmpty(), onValueChange = { p["dedupField"] = it }, label = { Text("去重依据字段 (留空=正文，填 title 或 msg_no)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         val curDedupSec = p["windowSeconds"]?.toIntOrNull() ?: ((p["windowMinutes"]?.toIntOrNull() ?: 10) * 60)
                         DurationUnitInput(
                             label = "去重时间窗",
@@ -1962,19 +2054,19 @@ private fun NodeParamEditDialogV2(
                         )
                     }
                     NodeType.TEXT_TRUNCATE -> {
-                        OutlinedTextField(value = p["maxChars"] ?: "200", onValueChange = { p["maxChars"] = it }, label = { Text("最大字符数 (0不限)") }, singleLine = true)
-                        OutlinedTextField(value = p["maxLines"] ?: "0", onValueChange = { p["maxLines"] = it }, label = { Text("最大行数 (0不限)") }, singleLine = true)
-                        OutlinedTextField(value = p["suffix"] ?: "...", onValueChange = { p["suffix"] = it }, label = { Text("截断省略后缀") }, singleLine = true)
+                        OutlinedTextField(value = p["maxChars"] ?: "200", onValueChange = { p["maxChars"] = it }, label = { Text("最大字符数 (0不限)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = p["maxLines"] ?: "0", onValueChange = { p["maxLines"] = it }, label = { Text("最大行数 (0不限)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = p["suffix"] ?: "...", onValueChange = { p["suffix"] = it }, label = { Text("截断省略后缀") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                     NodeType.TEXT_SPLIT_JOIN -> {
                         Text("例：填「、」即可在每次遇到「、」时自动换行", fontSize = 11.sp, color = c.green)
-                        OutlinedTextField(value = p["split"].orEmpty(), onValueChange = { p["split"] = it }, label = { Text("遇到什么字符就换行 (如 、 或 |)") }, singleLine = true)
+                        OutlinedTextField(value = p["split"].orEmpty(), onValueChange = { p["split"] = it }, label = { Text("遇到什么字符就换行 (如 、 或 |)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                             Text("换行后保留原分隔符", fontSize = 12.sp, color = c.textPrimary)
                             Switch(checked = p["keepSep"] == "true", onCheckedChange = { p["keepSep"] = it.toString() })
                         }
-                        OutlinedTextField(value = p["appendText"].orEmpty(), onValueChange = { p["appendText"] = it }, label = { Text("在文本后方追加字段 (支持 {{battery}})") })
-                        OutlinedTextField(value = p["exempt"].orEmpty(), onValueChange = { p["exempt"] = it }, label = { Text("豁免词：包含这些词的行不拆分 (逗号分隔)") }, singleLine = true)
+                        OutlinedTextField(value = p["appendText"].orEmpty(), onValueChange = { p["appendText"] = it }, label = { Text("在文本后方追加字段 (支持 {{battery}})") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = p["exempt"].orEmpty(), onValueChange = { p["exempt"] = it }, label = { Text("豁免词：包含这些词的行不拆分 (逗号分隔)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                     NodeType.TEXT_INSERT -> {
                         Text("支持在开头、指定字段中间或末尾插入自定义内容及 {{battery}} / {{signal}}：", fontSize = 11.sp, color = c.green)
@@ -1985,29 +2077,29 @@ private fun NodeParamEditDialogV2(
                             FilterChip(selected = pos == "end", onClick = { p["position"] = "end" }, label = { Text("末尾小尾巴", fontSize = 11.sp) })
                         }
                         if (pos == "after") {
-                            OutlinedTextField(value = p["anchor"].orEmpty(), onValueChange = { p["anchor"] = it }, label = { Text("插在哪个词后面（例如：订单号：）") }, singleLine = true)
+                            OutlinedTextField(value = p["anchor"].orEmpty(), onValueChange = { p["anchor"] = it }, label = { Text("插在哪个词后面（例如：订单号：）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                         }
-                        OutlinedTextField(value = p["content"].orEmpty(), onValueChange = { p["content"] = it }, label = { Text("要插入的内容 (如  | 电量:{{battery}})") })
+                        OutlinedTextField(value = p["content"].orEmpty(), onValueChange = { p["content"] = it }, label = { Text("要插入的内容 (如  | 电量:{{battery}})") }, modifier = Modifier.fillMaxWidth())
                     }
                     NodeType.TEXT_REGEX_REPLACE -> {
-                        OutlinedTextField(value = p["pattern"].orEmpty(), onValueChange = { p["pattern"] = it }, label = { Text("正则 (如 /,\\s*$/gm)") }, singleLine = true)
-                        OutlinedTextField(value = p["replace"].orEmpty(), onValueChange = { p["replace"] = it }, label = { Text("替换为 (支持 $1)") }, singleLine = true)
+                        OutlinedTextField(value = p["pattern"].orEmpty(), onValueChange = { p["pattern"] = it }, label = { Text("正则 (如 /,\\s*$/gm)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = p["replace"].orEmpty(), onValueChange = { p["replace"] = it }, label = { Text("替换为 (支持 $1)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                     NodeType.TEXT_REGEX_EXTRACT -> {
-                        OutlinedTextField(value = p["name"] ?: "code", onValueChange = { p["name"] = it }, label = { Text("输出变量名 (下游用 {{name}})") }, singleLine = true)
-                        OutlinedTextField(value = p["pattern"].orEmpty(), onValueChange = { p["pattern"] = it }, label = { Text("正则 (如 /【(\\d+)】/)") }, singleLine = true)
-                        OutlinedTextField(value = p["group"] ?: "1", onValueChange = { p["group"] = it }, label = { Text("捕获组序号") }, singleLine = true)
+                        OutlinedTextField(value = p["name"] ?: "code", onValueChange = { p["name"] = it }, label = { Text("输出变量名 (下游用 {{name}})") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = p["pattern"].orEmpty(), onValueChange = { p["pattern"] = it }, label = { Text("正则 (如 /【(\\d+)】/)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = p["group"] ?: "1", onValueChange = { p["group"] = it }, label = { Text("捕获组序号") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                     NodeType.TEXT_FIELD_EXTRACT -> {
-                        OutlinedTextField(value = p["fields"].orEmpty(), onValueChange = { p["fields"] = it }, label = { Text("抽取字段名 (逗号分隔)") })
+                        OutlinedTextField(value = p["fields"].orEmpty(), onValueChange = { p["fields"] = it }, label = { Text("抽取字段名 (逗号分隔)") }, modifier = Modifier.fillMaxWidth())
                     }
                     NodeType.STAT_COUNT -> {
-                        OutlinedTextField(value = p["minThreshold"] ?: "1", onValueChange = { p["minThreshold"] = it }, label = { Text("达到第 N 次才放行 (默认1)") }, singleLine = true)
+                        OutlinedTextField(value = p["minThreshold"] ?: "1", onValueChange = { p["minThreshold"] = it }, label = { Text("达到第 N 次才放行 (默认1)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                     NodeType.FORMAT_TEMPLATE -> {
                         Text("可用变量：{{sender}}(发信人/号码) {{sim}}(SIM卡槽) {{call_type}}(电话类型) {{app}}(应用) {{title}} {{text}} {{battery}} {{signal}}", fontSize = 11.sp, color = c.textSecondary)
-                        OutlinedTextField(value = p["title"].orEmpty(), onValueChange = { p["title"] = it }, label = { Text("推送标题模板 (如 {{app}} · {{sender}})") })
-                        OutlinedTextField(value = p["body"].orEmpty(), onValueChange = { p["body"] = it }, label = { Text("推送正文模板 (支持 {{text}})") })
+                        OutlinedTextField(value = p["title"].orEmpty(), onValueChange = { p["title"] = it }, label = { Text("推送标题模板 (如 {{app}} · {{sender}})") }, modifier = Modifier.fillMaxWidth())
+                        OutlinedTextField(value = p["body"].orEmpty(), onValueChange = { p["body"] = it }, label = { Text("推送正文模板 (支持 {{text}})") }, modifier = Modifier.fillMaxWidth())
                     }
                     NodeType.JS_PROCESS -> {
                         Text("可直接引用「全局脚本库」或编写本节点专属加工脚本：", fontSize = 11.sp, color = c.textSecondary)
@@ -2018,7 +2110,7 @@ private fun NodeParamEditDialogV2(
                             }
                         }
                         if (p["globalTaskId"].isNullOrBlank()) {
-                            OutlinedTextField(value = p["script"].orEmpty(), onValueChange = { p["script"] = it }, label = { Text("JS 加工代码 (inputText -> 返回新文本)") }, modifier = Modifier.height(120.dp))
+                            OutlinedTextField(value = p["script"].orEmpty(), onValueChange = { p["script"] = it }, label = { Text("JS 加工代码 (inputText -> 返回新文本)") }, modifier = Modifier.fillMaxWidth().height(120.dp))
                         }
                     }
                     NodeType.ACTION_DELAY -> {
@@ -2038,27 +2130,117 @@ private fun NodeParamEditDialogV2(
                         )
                     }
                     NodeType.ACTION_WOL -> {
-                        Text("点选已保存的局域网设备，或手动填写 MAC 地址：", fontSize = 11.sp, color = c.green)
+                        val wolScope = rememberCoroutineScope()
+                        var scanningLan by remember { mutableStateOf(false) }
+                        var scanHint by remember { mutableStateOf("") }
+                        var lanResults by remember { mutableStateOf<List<com.afarmessage.app.service.LanDeviceInfo>>(emptyList()) }
+                        var showManualWol by remember { mutableStateOf(wolDevices.isEmpty() && p["mac"].isNullOrBlank()) }
+
                         if (wolDevices.isNotEmpty()) {
-                            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("已绑定设备（点击直接选用）：", fontSize = 11.sp, color = c.green, fontWeight = FontWeight.Medium)
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 wolDevices.forEach { dev ->
-                                    FilterChip(
-                                        selected = p["wolDeviceId"] == dev.id || p["mac"].equals(dev.mac, true),
+                                    val chosen = p["wolDeviceId"] == dev.id || (p["mac"].orEmpty().isNotBlank() && p["mac"].equals(dev.mac, true))
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (chosen) c.green.copy(alpha = 0.14f) else c.bg,
+                                        border = BorderStroke(1.dp, if (chosen) c.green else c.border),
                                         onClick = {
                                             p["wolDeviceId"] = dev.id
                                             p["mac"] = dev.mac
                                             p["broadcastIp"] = dev.broadcastIp
                                             p["port"] = dev.port.toString()
-                                            if (label == NodeType.ACTION_WOL.label) label = "唤醒 ${dev.name}"
+                                            if (label == NodeType.ACTION_WOL.label || label.startsWith("唤醒 ")) label = "唤醒 ${dev.name}"
                                         },
-                                        label = { Text(dev.name, fontSize = 11.sp) }
-                                    )
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(dev.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                                                Text("${dev.mac} · ${dev.hostIp.ifBlank { dev.broadcastIp }}", fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            if (chosen) Icon(Icons.Default.CheckCircle, contentDescription = null, tint = c.green, modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Text("暂无已绑定设备，点击下方扫描局域网自动发现：", fontSize = 11.sp, color = c.textSecondary)
+                        }
+
+                        OutlinedButton(
+                            enabled = !scanningLan,
+                            onClick = {
+                                scanningLan = true
+                                scanHint = "正在扫描局域网活跃设备..."
+                                wolScope.launch {
+                                    lanResults = com.afarmessage.app.service.LanScanner.scanSubnet { done, found ->
+                                        scanHint = "扫描进度 $done / 254 · 已发现 $found 台"
+                                    }
+                                    scanningLan = false
+                                    scanHint = if (lanResults.isEmpty()) "未扫描到局域网设备" else "发现 ${lanResults.size} 台设备，点击即可选用并绑定"
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text(if (scanningLan) scanHint else "🔍 扫描当前局域网设备") }
+
+                        if (scanHint.isNotBlank() && !scanningLan) {
+                            Text(scanHint, fontSize = 11.sp, color = c.textSecondary)
+                        }
+                        if (lanResults.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                lanResults.forEach { d ->
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = c.bg,
+                                        border = BorderStroke(1.dp, c.border),
+                                        onClick = {
+                                            p["mac"] = d.mac
+                                            p["broadcastIp"] = d.broadcastIp
+                                            p["port"] = "9"
+                                            if (d.mac.isNotBlank()) {
+                                                val newDev = WolDevice(name = d.hostname, mac = d.mac, broadcastIp = d.broadcastIp, hostIp = d.ip)
+                                                p["wolDeviceId"] = newDev.id
+                                                ConfigRepository.updateConfig { cfg ->
+                                                    if (cfg.wolDevices.any { it.mac.equals(d.mac, true) }) cfg
+                                                    else cfg.copy(wolDevices = cfg.wolDevices + newDev)
+                                                }
+                                                scanHint = "✓ 已选用并绑定「${d.hostname}」(${d.mac})"
+                                            } else {
+                                                showManualWol = true
+                                                scanHint = "已填入广播地址，请补填「${d.hostname}」的 MAC 地址"
+                                            }
+                                            if (label == NodeType.ACTION_WOL.label || label.startsWith("唤醒 ")) label = "唤醒 ${d.hostname}"
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text("${d.hostname} (${d.ip})", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                                                Text(d.mac.ifBlank { "未获取到 MAC（点击后可补填）" }, fontSize = 10.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary)
+                                            }
+                                            Text("选用", fontSize = 11.sp, color = c.green, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
                                 }
                             }
                         }
-                        OutlinedTextField(value = p["mac"].orEmpty(), onValueChange = { p["mac"] = it; p["wolDeviceId"] = "" }, label = { Text("目标设备 MAC") }, singleLine = true)
-                        OutlinedTextField(value = p["broadcastIp"] ?: "255.255.255.255", onValueChange = { p["broadcastIp"] = it }, label = { Text("广播地址") }, singleLine = true)
-                        OutlinedTextField(value = p["port"] ?: "9", onValueChange = { p["port"] = it }, label = { Text("UDP 端口 (默认 9)") }, singleLine = true)
+
+                        TextButton(
+                            onClick = { showManualWol = !showManualWol },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                        ) {
+                            Text(if (showManualWol) "收起手动填写 ▴" else "⚙ 手动填写 / 修改 MAC 参数 ▾", fontSize = 11.sp, color = c.textSecondary)
+                        }
+                        if (showManualWol) {
+                            OutlinedTextField(value = p["mac"].orEmpty(), onValueChange = { p["mac"] = it; p["wolDeviceId"] = "" }, label = { Text("目标设备 MAC") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(value = p["broadcastIp"] ?: "255.255.255.255", onValueChange = { p["broadcastIp"] = it }, label = { Text("广播地址") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                            OutlinedTextField(value = p["port"] ?: "9", onValueChange = { p["port"] = it }, label = { Text("UDP 端口 (默认 9)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                        }
                     }
                     NodeType.ACTION_DISCARD -> {
                         Text("命中规则后不向任何外部通道推送：", fontSize = 11.sp, color = c.amber)
