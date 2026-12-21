@@ -242,8 +242,13 @@ object ConfigRepository {
     fun getFlowsUsingChannel(channel: ChannelConfig): List<String> {
         return _config.value.flows.filter { f ->
             f.nodes.any { n ->
-                n.type == NodeType.OUTPUT_CHANNEL &&
-                    n.params["channelIds"].orEmpty().split(",").map { it.trim() }.any { it == channel.id || it == channel.name }
+                if (n.type != NodeType.OUTPUT_CHANNEL) return@any false
+                val allRefs = buildList {
+                    addAll(n.params["channelIds"].orEmpty().split(","))
+                    add(n.params["primaryChannelId"].orEmpty())
+                    addAll(n.params["standbyChannelIds"].orEmpty().split(","))
+                }.map { it.trim() }.filter { it.isNotEmpty() }
+                allRefs.any { it == channel.id || it == channel.name }
             }
         }.map { "#${it.ruleOrder} ${it.name}" }
     }

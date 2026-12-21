@@ -31,6 +31,7 @@ import com.afarmessage.app.engine.ChannelSender
 import com.afarmessage.app.engine.RhinoJsEngine
 import com.afarmessage.app.model.*
 import com.afarmessage.app.service.*
+import com.afarmessage.app.ui.components.DurationUnitInput
 import com.afarmessage.app.ui.components.afarFloatingShadow
 import com.afarmessage.app.ui.components.rubberVerticalOverscroll
 import com.afarmessage.app.ui.theme.LocalAfarColors
@@ -391,10 +392,20 @@ fun WatchdogSettingsScreen(
                     Switch(checked = kaEnabled, onCheckedChange = { kaEnabled = it })
                 }
                 OutlinedTextField(value = kaPkgs, onValueChange = { kaPkgs = it }, label = { Text("要守护的软件包名（多个用逗号隔开）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = kaInterval, onValueChange = { kaInterval = it }, label = { Text("检查间隔(30~60秒)") }, singleLine = true, modifier = Modifier.weight(1f))
-                    OutlinedTextField(value = kaGrace, onValueChange = { kaGrace = it }, label = { Text("手动操作保护(秒)") }, singleLine = true, modifier = Modifier.weight(1f))
-                }
+                DurationUnitInput(
+                    label = "防漏消息检查间隔",
+                    totalSeconds = kaInterval.toIntOrNull() ?: 45,
+                    minSeconds = 10,
+                    maxSeconds = 3600,
+                    onSecondsChange = { kaInterval = it.toString() }
+                )
+                DurationUnitInput(
+                    label = "手动操作保护时长",
+                    totalSeconds = kaGrace.toIntOrNull() ?: 20,
+                    minSeconds = 5,
+                    maxSeconds = 600,
+                    onSecondsChange = { kaGrace = it.toString() }
+                )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("软件停在主界面时自动退回桌面", fontSize = 13.sp, color = c.textPrimary)
                     Switch(checked = kaForceBg, onCheckedChange = { kaForceBg = it })
@@ -413,7 +424,13 @@ fun WatchdogSettingsScreen(
                     Switch(checked = hbOn, onCheckedChange = { hbOn = it })
                 }
                 OutlinedTextField(value = hbUrl, onValueChange = { hbUrl = it }, label = { Text("心跳 URL") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = hbMin, onValueChange = { hbMin = it }, label = { Text("上报间隔 (分钟)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                DurationUnitInput(
+                    label = "心跳上报间隔",
+                    totalSeconds = (hbMin.toIntOrNull() ?: 20) * 60,
+                    minSeconds = 60,
+                    maxSeconds = 86400,
+                    onSecondsChange = { hbMin = (it / 60).coerceAtLeast(1).toString() }
+                )
             }
         }
     }

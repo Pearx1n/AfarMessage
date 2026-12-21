@@ -251,6 +251,10 @@ object DagExecutor {
                 NodeType.FILTER_TAGS -> {
                     val haystack = "$currentTitle\n$currentText"
                     val matchAction = node.params["matchAction"].orEmpty().uppercase()
+                    if (matchAction == "PASS_ALL") {
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "直通转发（不做过滤，全部放行）"))
+                        return true to false
+                    }
                     val singleExpr = node.params["expr"].orEmpty().trim()
                     if (matchAction.isNotBlank() && singleExpr.isNotBlank()) {
                         val terms = splitCsv(singleExpr)
@@ -400,7 +404,8 @@ object DagExecutor {
                     }
                 }
                 NodeType.FILTER_DEDUP -> {
-                    val windowMin = node.params["windowMinutes"]?.toLongOrNull() ?: 10L
+                    val windowSec = node.params["windowSeconds"]?.toLongOrNull()
+                        ?: ((node.params["windowMinutes"]?.toLongOrNull() ?: 10L) * 60L)
                     val fieldKey = node.params["dedupField"].orEmpty().trim()
                     val dedupTarget = when {
                         fieldKey.equals("title", true) -> currentTitle
@@ -414,8 +419,9 @@ object DagExecutor {
                         dedupCache.entries.removeIf { it.value < cutoff }
                     }
                     val prev = dedupCache[key]
-                    if (!dryRun && prev != null && (now - prev) < windowMin * 60_000L) {
-                        traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "${windowMin}分钟内相同字段已去重"))
+                    if (!dryRun && prev != null && (now - prev) < windowSec * 1_000L) {
+                        val winLbl = com.afarmessage.app.ui.components.formatDurationSeconds(windowSec.toInt())
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "${winLbl}内相同内容已去重"))
                         false to true
                     } else {
                         if (!dryRun) dedupCache[key] = now
@@ -735,12 +741,13 @@ object DagExecutor {
                         val skipIfFg = node.params["skipIfForeground"] != "false"
                         val a11y = com.afarmessage.app.service.AfarAccessibilityService.instance
                         val fgPkg = a11y?.currentForegroundPackage().orEmpty()
+                        val onNonHomeAfar = fgPkg.equals(AfarMessageApp.instance.packageName, ignoreCase = true) && !AutomationLocks.isOnHomeScreen
                         if (dryRun) {
                             sentChannels.add("切换:$targetPkg")
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "试跑动作：启动 / 切换应用 → $targetPkg"))
-                        } else if (AutomationLocks.isEditingCard) {
+                        } else if (AutomationLocks.isEditingCard || onNonHomeAfar) {
                             passed = false
-                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", currentText, "", "正在卡片编辑页，暂停应用切换"))
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", currentText, "", "当前处于非首页界面，暂停应用切换"))
                             break
                         } else if (skipIfFg && fgPkg.equals(targetPkg, ignoreCase = true)) {
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "$targetPkg 已在前台，跳过重复启动"))
@@ -757,12 +764,14 @@ object DagExecutor {
                     }
 
                     NodeType.ACTION_GO_HOME -> {
+                        val fgPkg = com.afarmessage.app.service.AfarAccessibilityService.instance?.currentForegroundPackage().orEmpty()
+                        val onNonHomeAfar = fgPkg.equals(AfarMessageApp.instance.packageName, ignoreCase = true) && !AutomationLocks.isOnHomeScreen
                         if (dryRun) {
                             sentChannels.add("返回桌面")
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, currentText, "试跑动作：返回桌面"))
-                        } else if (AutomationLocks.isEditingCard) {
+                        } else if (AutomationLocks.isEditingCard || onNonHomeAfar) {
                             passed = false
-                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", currentText, "", "正在卡片编辑页，暂停返回桌面"))
+                            traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", currentText, "", "当前处于非首页界面，暂停返回桌面"))
                             break
                         } else {
                             val a11y = com.afarmessage.app.service.AfarAccessibilityService.instance

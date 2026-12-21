@@ -58,6 +58,7 @@ import com.afarmessage.app.ui.components.BookPageRouter
 import com.afarmessage.app.ui.components.ConstellationStarsCanvas
 import com.afarmessage.app.ui.components.EnteCardBottomSheet
 import com.afarmessage.app.ui.components.afarFloatingShadow
+import com.afarmessage.app.ui.components.formatDurationSeconds
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -227,14 +228,20 @@ fun MainScreen(
         val activeActions = flow.nodes.filter { !it.bypassed }
         val hasValidWol = activeActions.any { it.type == NodeType.ACTION_WOL && (!it.params["mac"].isNullOrBlank() || !it.params["wolDeviceId"].isNullOrBlank()) }
         val hasDiscard = activeActions.any { it.type == NodeType.ACTION_DISCARD }
+        val hasAppControl = activeActions.any { it.type == NodeType.ACTION_LAUNCH_APP || it.type == NodeType.ACTION_GO_HOME }
         val outNodes = activeActions.filter { it.type == NodeType.OUTPUT_CHANNEL }
-        val hasValidChannel = outNodes.flatMap { it.params["channelIds"].orEmpty().split(",") }
-            .filter { it.isNotBlank() }
-            .any { id ->
+        val hasValidChannel = outNodes.any { n ->
+            val refs = if ((n.params["dispatchMode"] ?: "BROADCAST").equals("ACTIVE_STANDBY", true)) {
+                (listOf(n.params["primaryChannelId"].orEmpty()) + n.params["standbyChannelIds"].orEmpty().split(","))
+            } else {
+                n.params["channelIds"].orEmpty().split(",")
+            }.map { it.trim() }.filter { it.isNotEmpty() }
+            refs.any { id ->
                 val ch = config.channels.firstOrNull { it.id == id || it.name == id }
                 ch != null && ch.enabled && isChannelUsable(ch)
             }
-        return hasValidChannel || hasValidWol || hasDiscard
+        }
+        return hasValidChannel || hasValidWol || hasDiscard || hasAppControl
     }
 
     val activeRoute: AppRoute = when {
@@ -249,6 +256,10 @@ fun MainScreen(
         showReportDialog -> AppRoute.ReportSettings
         showProxyDialog -> AppRoute.ProxySettings
         else -> AppRoute.Home
+    }
+    SideEffect {
+        com.afarmessage.app.engine.AutomationLocks.isOnHomeScreen =
+            (activeRoute == AppRoute.Home && !drawerState.isOpen && !showRecycleBin && !showUpdateDialog && !showLangDialog)
     }
 
     fun closeSecondaryRoute() {
@@ -1649,7 +1660,7 @@ private fun GuidedCardGroupItem(
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     members.forEach { m ->
                         val accent = colorForSource(m.sourceType)
-                        val srcBadge = if (m.isScheduleCard()) "每 ${m.safeScheduleIntervalSeconds()} 秒" else m.sourceType.label
+                        val srcBadge = if (m.isScheduleCard()) "每 ${formatDurationSeconds(m.safeScheduleIntervalSeconds())}" else m.sourceType.label
                         val subSummary = m.nodes.take(3).joinToString(" → ") { it.label }.ifBlank { "未配置积木" }
                         var childTopY by remember(m.id) { mutableFloatStateOf(0f) }
                         Surface(
@@ -1749,11 +1760,36 @@ private fun FlowCardItem(
     val ctx = LocalContext.current
     val tagChips = flow.nodes.take(3).map { it.label to false }
     val outNames = flow.nodes.filter { it.type == NodeType.OUTPUT_CHANNEL }
-        .flatMap { it.params["channelIds"].orEmpty().split(",") }
-        .mapNotNull { id -> config.channels.firstOrNull { it.id == id || it.name == id }?.name }
+        .mapNotNull { n ->
+            if ((n.params["dispatchMode"] ?: "BROADCAST").equals("ACTIVE_STANDBY", true)) {
+                val pId = n.params["primaryChannelId"].orEmpty().trim()
+                val pName = config.channels.firstOrNull { it.id == pId || it.name == pId }?.name
+                val sNames = n.params["standbyChannelIds"].orEmpty().split(",").map { it.trim() }
+                    .mapNotNull { id -> config.channels.firstOrNull { it.id == id || it.name == id }?.name }
+                    .distinct()
+                when {
+                    pName != null && sNames.isNotEmpty() -> "主:$pName / 备:${sNames.joinToString(",")}"
+                    pName != null -> "主:$pName"
+                    sNames.isNotEmpty() -> "备:${sNames.joinToString(",")}"
+                    else -> null
+                }
+            } else {
+                val names = n.params["channelIds"].orEmpty().split(",").map { it.trim() }
+                    .mapNotNull { id -> config.channels.firstOrNull { it.id == id || it.name == id }?.name }
+                    .distinct()
+                if (names.isNotEmpty()) names.joinToString(" · ") else null
+            }
+        }
         .distinct()
         .joinToString(" · ")
-        .ifBlank { "未绑定渠道" }
+        .ifBlank {
+            when {
+                flow.nodes.any { it.type == NodeType.ACTION_LAUNCH_APP || it.type == NodeType.ACTION_GO_HOME } -> "应用调度"
+                flow.nodes.any { it.type == NodeType.ACTION_WOL } -> "局域网唤醒"
+                flow.nodes.any { it.type == NodeType.ACTION_DISCARD } -> "静默记录"
+                else -> "未绑定渠道"
+            }
+        }
 
     PulseTaskCard(
         category = "#${flow.ruleOrder} · ${flow.sourceType.label} · ${if (flow.continueOnMatch) "继续→" else "命中即停"}",

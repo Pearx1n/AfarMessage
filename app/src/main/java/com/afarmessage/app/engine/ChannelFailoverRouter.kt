@@ -25,10 +25,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import java.util.concurrent.ConcurrentHashMap
 
-/** Shared automation mutex, editing guard, and app-switch cooldown preventing overlapping background switches. */
+/** Shared automation mutex, Home-screen timer gate, and app-switch cooldown preventing overlapping background switches. */
 object AutomationLocks {
     val fullTextMutex = Mutex()
     @Volatile var isEditingCard: Boolean = false
+    @Volatile var isOnHomeScreen: Boolean = true
     @Volatile var lastAppSwitchAt: Long = 0L
     const val APP_SWITCH_COOLDOWN_MS: Long = 5_000L
 }

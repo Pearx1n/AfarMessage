@@ -124,31 +124,46 @@ class KeepAliveService : Service() {
             }
         }
 
-        // Unified Schedule-triggered cards loop (1s tick, mutex-protected against fullText & peer schedule cards)
+        // Unified Schedule-triggered cards loop (1s tick; freezes app-switch timers on any non-Home AfarMessage screen!)
         scope.launch {
             delay(8_000L)
             val lastRunMap = java.util.concurrent.ConcurrentHashMap<String, Long>()
+            var prevTickAt = System.currentTimeMillis()
             while (isActive) {
+                val now = System.currentTimeMillis()
+                val tickDelta = (now - prevTickAt).coerceIn(0L, 5_000L)
+                prevTickAt = now
+                val fgPkg = AfarAccessibilityService.instance?.currentForegroundPackage().orEmpty()
+                val freezeSwitchTimer = com.afarmessage.app.engine.AutomationLocks.isEditingCard ||
+                    (fgPkg.equals(packageName, ignoreCase = true) && !com.afarmessage.app.engine.AutomationLocks.isOnHomeScreen)
+
                 val scheduledFlows = ConfigRepository.config.value.flows
                     .filter { it.enabled && it.isScheduleCard() }
                     .sortedBy { it.ruleOrder }
                 if (scheduledFlows.isNotEmpty()) {
-                    val now = System.currentTimeMillis()
                     for (flow in scheduledFlows) {
-                        val intervalMs = flow.safeScheduleIntervalSeconds() * 1000L
-                        val lastAt = lastRunMap[flow.id] ?: 0L
-                        if (now - lastAt < intervalMs) continue
                         val switchesApp = flow.nodes.any {
                             it.type == com.afarmessage.app.model.NodeType.ACTION_LAUNCH_APP ||
                                 it.type == com.afarmessage.app.model.NodeType.ACTION_GO_HOME
                         }
-                        if (switchesApp && com.afarmessage.app.engine.AutomationLocks.isEditingCard) continue
+                        if (switchesApp && freezeSwitchTimer) {
+                            // Freeze timer countdown while user is on any non-Home page inside AfarMessage!
+                            val existing = lastRunMap[flow.id]
+                            lastRunMap[flow.id] = if (existing == null || existing == 0L) now else existing + tickDelta
+                            continue
+                        }
+                        val intervalMs = flow.safeScheduleIntervalSeconds() * 1000L
+                        val lastAt = lastRunMap[flow.id] ?: now.also { lastRunMap[flow.id] = it }
+                        if (now - lastAt < intervalMs) continue
                         if (switchesApp && (now - com.afarmessage.app.engine.AutomationLocks.lastAppSwitchAt < com.afarmessage.app.engine.AutomationLocks.APP_SWITCH_COOLDOWN_MS)) continue
                         if (com.afarmessage.app.engine.AutomationLocks.fullTextMutex.isLocked) continue
                         lastRunMap[flow.id] = now
                         runCatching {
                             com.afarmessage.app.engine.AutomationLocks.fullTextMutex.withLock {
-                                if (switchesApp && com.afarmessage.app.engine.AutomationLocks.isEditingCard) return@withLock
+                                val curFg = AfarAccessibilityService.instance?.currentForegroundPackage().orEmpty()
+                                val stillFrozen = com.afarmessage.app.engine.AutomationLocks.isEditingCard ||
+                                    (curFg.equals(packageName, ignoreCase = true) && !com.afarmessage.app.engine.AutomationLocks.isOnHomeScreen)
+                                if (switchesApp && stillFrozen) return@withLock
                                 val msg = com.afarmessage.app.model.IncomingMessage(
                                     sourceType = com.afarmessage.app.model.SourceType.SCHEDULE,
                                     appName = "定时触发",
@@ -169,7 +184,9 @@ class KeepAliveService : Service() {
     }
 
     private suspend fun runTargetAppKeepAliveCheck(ka: com.afarmessage.app.model.TargetAppKeepAliveConfig) {
+        val fgCheck = AfarAccessibilityService.instance?.currentForegroundPackage().orEmpty()
         if (com.afarmessage.app.engine.AutomationLocks.isEditingCard) return
+        if (fgCheck.equals(packageName, ignoreCase = true) && !com.afarmessage.app.engine.AutomationLocks.isOnHomeScreen) return
         if (System.currentTimeMillis() - com.afarmessage.app.engine.AutomationLocks.lastAppSwitchAt < com.afarmessage.app.engine.AutomationLocks.APP_SWITCH_COOLDOWN_MS) return
         if (com.afarmessage.app.engine.AutomationLocks.fullTextMutex.isLocked) return
         com.afarmessage.app.engine.AutomationLocks.fullTextMutex.withLock {

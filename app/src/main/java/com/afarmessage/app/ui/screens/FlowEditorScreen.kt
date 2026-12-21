@@ -42,7 +42,9 @@ import com.afarmessage.app.data.ConfigRepository
 import com.afarmessage.app.engine.DagExecutor
 import com.afarmessage.app.engine.PipelineDsl
 import com.afarmessage.app.model.*
+import com.afarmessage.app.ui.components.DurationUnitInput
 import com.afarmessage.app.ui.components.afarFloatingShadow
+import com.afarmessage.app.ui.components.formatDurationSeconds
 import com.afarmessage.app.ui.components.rubberVerticalOverscroll
 import com.afarmessage.app.ui.theme.LocalEnteColors
 import kotlinx.coroutines.Dispatchers
@@ -428,28 +430,23 @@ fun FlowEditorScreen(
                             FilterChip(selected = sw.watchPosition, onClick = { mutateDraft { it.copy(screenWatch = sw.copy(watchPosition = !sw.watchPosition)) } }, label = { Text("位置坐标", fontSize = 11.sp) })
                         }
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = sw.intervalSeconds.toString(),
-                                onValueChange = { v ->
-                                    val sec = v.filter { it.isDigit() }.toIntOrNull()?.coerceIn(2, 3600) ?: 5
-                                    mutateDraft { it.copy(screenWatch = sw.copy(intervalSeconds = sec)) }
-                                },
-                                label = { Text("检测间隔(秒)", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedTextField(
-                                value = sw.pixelDiffThreshold.toString(),
-                                onValueChange = { v ->
-                                    val pct = v.toFloatOrNull()?.coerceIn(0.5f, 100f) ?: 5f
-                                    mutateDraft { it.copy(screenWatch = sw.copy(pixelDiffThreshold = pct)) }
-                                },
-                                label = { Text("像素阈值(%)", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+                        DurationUnitInput(
+                            label = "盯屏检测间隔",
+                            totalSeconds = sw.intervalSeconds,
+                            minSeconds = 2,
+                            maxSeconds = 86400,
+                            onSecondsChange = { sec -> mutateDraft { it.copy(screenWatch = sw.copy(intervalSeconds = sec)) } }
+                        )
+                        OutlinedTextField(
+                            value = sw.pixelDiffThreshold.toString(),
+                            onValueChange = { v ->
+                                val pct = v.toFloatOrNull()?.coerceIn(0.5f, 100f) ?: 5f
+                                mutateDraft { it.copy(screenWatch = sw.copy(pixelDiffThreshold = pct)) }
+                            },
+                            label = { Text("画面像素变化阈值 (%)", fontSize = 11.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                         OutlinedTextField(
                             value = sw.matchRegex,
                             onValueChange = { v -> mutateDraft { it.copy(screenWatch = sw.copy(matchRegex = v)) } },
@@ -483,31 +480,21 @@ fun FlowEditorScreen(
                     // 2A-2. Schedule Interval Picker when SCHEDULE is selected
                     if (SourceType.SCHEDULE in activeSources) {
                         val curSec = draft.safeScheduleIntervalSeconds()
-                        var secInput by remember(draft.id, curSec) { mutableStateOf(curSec.toString()) }
-                        OutlinedTextField(
-                            value = secInput,
-                            onValueChange = { v ->
-                                val d = v.filter { it.isDigit() }
-                                secInput = d
-                                d.toIntOrNull()?.let { n ->
-                                    if (n >= 5) mutateDraft { it.copy(scheduleIntervalSeconds = n.coerceIn(5, 86400)) }
-                                }
-                            },
-                            label = { Text("定时循环间隔（秒，最小 5 秒）", fontSize = 11.sp) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
+                        DurationUnitInput(
+                            label = "定时循环间隔（最小 5 秒）",
+                            totalSeconds = curSec,
+                            minSeconds = 5,
+                            maxSeconds = 86400,
+                            onSecondsChange = { sec -> mutateDraft { it.copy(scheduleIntervalSeconds = sec) } }
                         )
                         Row(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            listOf(15 to "15 秒", 20 to "20 秒", 60 to "1 分钟", 300 to "5 分钟", 900 to "15 分钟").forEach { (sec, lbl) ->
+                            listOf(15 to "15 秒", 20 to "20 秒", 60 to "1 分钟", 300 to "5 分钟", 3600 to "1 小时").forEach { (sec, lbl) ->
                                 FilterChip(
                                     selected = curSec == sec,
-                                    onClick = {
-                                        secInput = sec.toString()
-                                        mutateDraft { it.copy(scheduleIntervalSeconds = sec) }
-                                    },
+                                    onClick = { mutateDraft { it.copy(scheduleIntervalSeconds = sec) } },
                                     label = { Text(lbl, fontSize = 11.sp) }
                                 )
                             }
@@ -703,7 +690,7 @@ fun FlowEditorScreen(
 
                     // 2D. Free-order Condition Blocks inside Section ②
                     if (condIndices.isEmpty()) {
-                        Text("暂无匹配条件（将放行所选来源的全部消息）", fontSize = 11.sp, color = c.textMuted)
+                        Text("✓ 当前为直通转发（不做任何过滤，收到即全部放行；如需筛选再点下方添加）", fontSize = 11.sp, color = c.green)
                     } else {
                         condIndices.forEachIndexed { localPos, globalIdx ->
                             val node = draft.nodes[globalIdx]
@@ -1626,6 +1613,7 @@ private fun SectionNodeBlock(
 
 private fun conditionBadgeLabel(node: FlowNode): String = when (node.type) {
     NodeType.FILTER_TAGS -> when (node.params["matchAction"]?.uppercase()) {
+        "PASS_ALL" -> "直通转发"
         "EXACT" -> "全部匹配"
         "NOT" -> "反向(非)"
         "IGNORE" -> "忽略丢弃"
@@ -1641,22 +1629,90 @@ private fun conditionBadgeLabel(node: FlowNode): String = when (node.type) {
     else -> node.type.category
 }
 
-private fun summarizeNodeParams(node: FlowNode): String = when (node.type) {
-    NodeType.FILTER_TAGS -> {
-        val expr = node.params["expr"].orEmpty()
-        if (expr.isNotBlank()) "${conditionBadgeLabel(node)}: $expr"
-        else node.params.entries.filter { it.value.isNotBlank() && it.key != "matchAction" }.joinToString(" | ") { "${it.key}=${it.value.take(28)}" }
-    }
-    NodeType.TEXT_INSERT -> {
-        val pos = when (node.params["position"]) {
-            "start" -> "开头"
-            "after" -> "在「${node.params["anchor"].orEmpty()}」后"
-            else -> "末尾"
+private fun friendlyAppLabel(pkg: String): String = when (pkg.trim()) {
+    "com.afarmessage.app" -> "彼信"
+    "com.tencent.mm" -> "微信"
+    "com.tencent.wework" -> "企业微信"
+    "" -> "未指定"
+    else -> pkg.trim()
+}
+
+private fun summarizeNodeParams(node: FlowNode): String {
+    val cfg = ConfigRepository.config.value
+    fun resolveChannelName(idOrName: String): String =
+        cfg.channels.firstOrNull { it.id == idOrName || it.name == idOrName }?.name ?: idOrName
+
+    return when (node.type) {
+        NodeType.FILTER_TAGS -> {
+            if (node.params["matchAction"]?.equals("PASS_ALL", true) == true) {
+                "不做过滤，收到即全部放行"
+            } else {
+                val expr = node.params["expr"].orEmpty()
+                if (expr.isNotBlank()) "${conditionBadgeLabel(node)}：$expr"
+                else node.params.entries.filter { it.value.isNotBlank() && it.key != "matchAction" }.joinToString(" · ") { "${it.key}=${it.value.take(28)}" }
+            }
         }
-        "$pos 插入: ${node.params["content"].orEmpty().take(36)}"
+        NodeType.FILTER_DEDUP -> {
+            val sec = node.params["windowSeconds"]?.toIntOrNull()
+                ?: ((node.params["windowMinutes"]?.toIntOrNull() ?: 3) * 60)
+            "${formatDurationSeconds(sec)}内重复内容只发一次"
+        }
+        NodeType.FILTER_USER_IDLE -> "人工空闲 ≥ ${formatDurationSeconds(node.params["idleSeconds"]?.toIntOrNull() ?: 20)}才继续"
+        NodeType.FILTER_FOREGROUND_APP -> {
+            val op = if (node.params["matchMode"]?.equals("EQUALS", true) == true) "等于" else "不等于"
+            "当前前台 $op ${friendlyAppLabel(node.params["packageName"].orEmpty())}"
+        }
+        NodeType.AGGREGATE_CORRELATE -> {
+            val modeLbl = when (node.params["triggerMode"]?.uppercase()) {
+                "MIN_SOURCES" -> "多处确认"
+                "VALUE_CHANGE" -> "状态变化"
+                else -> "差异比对"
+            }
+            val win = node.params["windowSeconds"]?.toIntOrNull() ?: 180
+            "合并比对：$modeLbl · ${formatDurationSeconds(win)}窗口"
+        }
+        NodeType.TEXT_INSERT -> {
+            val pos = when (node.params["position"]) {
+                "start" -> "开头"
+                "after" -> "在「${node.params["anchor"].orEmpty()}」后"
+                else -> "末尾"
+            }
+            "$pos 插入：${node.params["content"].orEmpty().take(36)}"
+        }
+        NodeType.FORMAT_TEMPLATE -> {
+            val t = node.params["title"].orEmpty().trim()
+            if (t.isNotBlank()) "标题：$t" else "自定义正文排版"
+        }
+        NodeType.ACTION_DELAY -> "等待 ${formatDurationSeconds(node.params["seconds"]?.toIntOrNull() ?: 5)}后继续"
+        NodeType.ACTION_LAUNCH_APP -> "启动 / 切换至：${friendlyAppLabel(node.params["packageName"].orEmpty())}"
+        NodeType.ACTION_GO_HOME -> "返回桌面（将当前应用退回后台）"
+        NodeType.ACTION_WOL -> {
+            val devId = node.params["wolDeviceId"].orEmpty()
+            val devName = cfg.wolDevices.firstOrNull { it.id == devId }?.name ?: node.params["mac"].orEmpty().ifBlank { "未选设备" }
+            "唤醒设备：$devName"
+        }
+        NodeType.ACTION_DISCARD -> if (node.params["silentLog"] != "false") "匹配后静默记日志，不推送" else "匹配后直接丢弃"
+        NodeType.OUTPUT_CHANNEL -> {
+            val dMode = (node.params["dispatchMode"] ?: "BROADCAST").uppercase()
+            val extras = buildList {
+                if (node.params["includeBattery"] == "true") add("电量")
+                if (node.params["includeSignal"] == "true") add("信号")
+            }
+            val extraSuffix = if (extras.isNotEmpty()) " · 附带${extras.joinToString("/")}" else ""
+            if (dMode == "ACTIVE_STANDBY") {
+                val pId = node.params["primaryChannelId"].orEmpty().trim()
+                val pName = if (pId.isNotBlank()) resolveChannelName(pId) else "未选主通道"
+                val sNames = node.params["standbyChannelIds"].orEmpty().split(",").map { it.trim() }.filter { it.isNotEmpty() }.map(::resolveChannelName)
+                val sbPart = if (sNames.isNotEmpty()) " · 备用：${sNames.joinToString("、")}" else ""
+                "主用：$pName$sbPart$extraSuffix"
+            } else {
+                val names = node.params["channelIds"].orEmpty().split(",").map { it.trim() }.filter { it.isNotEmpty() }.map(::resolveChannelName)
+                val chPart = if (names.isNotEmpty()) names.joinToString("、") else "未选择推送通道"
+                "推送通道：$chPart$extraSuffix"
+            }
+        }
+        else -> node.params.entries.filter { it.value.isNotBlank() }.joinToString(" · ") { "${it.key}=${it.value.take(28)}" }
     }
-    NodeType.ACTION_DISCARD -> if (node.params["silentLog"] != "false") "匹配后静默记日志，不推送" else "匹配后直接丢弃"
-    else -> node.params.entries.filter { it.value.isNotBlank() }.joinToString(" | ") { "${it.key}=${it.value.take(28)}" }
 }
 
 @Composable
@@ -1687,6 +1743,7 @@ private fun NodeParamEditDialogV2(
                         Text("选择匹配动作（支持 *6a22* 通配符与 /正则/）：", fontSize = 11.sp, color = c.green)
                         Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(
+                                "PASS_ALL" to "直通转发(不过滤)",
                                 "PARTIAL" to "部分匹配",
                                 "EXACT" to "全部匹配",
                                 "NOT" to "反向匹配(非)",
@@ -1699,7 +1756,9 @@ private fun NodeParamEditDialogV2(
                                 )
                             }
                         }
-                        if (action != "LEGACY") {
+                        if (action == "PASS_ALL") {
+                            Text("不做任何过滤，收到来源消息后直接全部放行。", fontSize = 12.sp, color = c.green)
+                        } else if (action != "LEGACY") {
                             if (keywords.isNotEmpty()) {
                                 Text("点选快捷词库：", fontSize = 11.sp, color = c.textSecondary)
                                 val curList = p["expr"].orEmpty().split(",").filter { it.isNotBlank() }.toMutableSet()
@@ -1840,10 +1899,14 @@ private fun NodeParamEditDialogV2(
                                         modifier = Modifier.fillMaxWidth()
                                     )
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedTextField(value = p["windowSeconds"] ?: "180", onValueChange = { p["windowSeconds"] = it }, label = { Text("等待配对时长(秒)", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
-                                    OutlinedTextField(value = p["targetValue"].orEmpty(), onValueChange = { p["targetValue"] = it }, label = { Text("重点推送值(选填)", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.weight(1f))
-                                }
+                                DurationUnitInput(
+                                    label = "等待配对时长",
+                                    totalSeconds = p["windowSeconds"]?.toIntOrNull() ?: 180,
+                                    minSeconds = 0,
+                                    maxSeconds = 86400,
+                                    onSecondsChange = { p["windowSeconds"] = it.toString() }
+                                )
+                                OutlinedTextField(value = p["targetValue"].orEmpty(), onValueChange = { p["targetValue"] = it }, label = { Text("重点推送值(选填)", fontSize = 11.sp) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                             }
                         }
                         TextButton(onClick = { showAggAdv = !showAggAdv }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)) {
@@ -1886,7 +1949,17 @@ private fun NodeParamEditDialogV2(
                     NodeType.FILTER_DEDUP -> {
                         Text("防止短时间内重复推送相同内容：", fontSize = 11.sp, color = c.textSecondary)
                         OutlinedTextField(value = p["dedupField"].orEmpty(), onValueChange = { p["dedupField"] = it }, label = { Text("去重依据字段 (留空=正文，填 title 或 msg_no)") }, singleLine = true)
-                        OutlinedTextField(value = p["windowMinutes"] ?: "10", onValueChange = { p["windowMinutes"] = it }, label = { Text("去重时间窗 (分钟)") }, singleLine = true)
+                        val curDedupSec = p["windowSeconds"]?.toIntOrNull() ?: ((p["windowMinutes"]?.toIntOrNull() ?: 10) * 60)
+                        DurationUnitInput(
+                            label = "去重时间窗",
+                            totalSeconds = curDedupSec,
+                            minSeconds = 5,
+                            maxSeconds = 86400,
+                            onSecondsChange = { sec ->
+                                p["windowSeconds"] = sec.toString()
+                                p["windowMinutes"] = (sec / 60).coerceAtLeast(1).toString()
+                            }
+                        )
                     }
                     NodeType.TEXT_TRUNCATE -> {
                         OutlinedTextField(value = p["maxChars"] ?: "200", onValueChange = { p["maxChars"] = it }, label = { Text("最大字符数 (0不限)") }, singleLine = true)
@@ -1949,13 +2022,20 @@ private fun NodeParamEditDialogV2(
                         }
                     }
                     NodeType.ACTION_DELAY -> {
-                        Text("延迟指定秒数后继续执行后续动作（试跑时自动跳过等待）：", fontSize = 11.sp, color = c.amber)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("5", "15", "30", "60").forEach { s ->
-                                FilterChip(selected = p["seconds"] == s, onClick = { p["seconds"] = s }, label = { Text("${s}秒", fontSize = 11.sp) })
+                        val curDelaySec = p["seconds"]?.toIntOrNull() ?: 5
+                        Text("延迟指定时长后继续执行后续动作（试跑时自动跳过等待）：", fontSize = 11.sp, color = c.amber)
+                        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(2 to "2秒", 5 to "5秒", 30 to "30秒", 60 to "1分", 300 to "5分").forEach { (sec, lbl) ->
+                                FilterChip(selected = curDelaySec == sec, onClick = { p["seconds"] = sec.toString() }, label = { Text(lbl, fontSize = 11.sp) })
                             }
                         }
-                        OutlinedTextField(value = p["seconds"] ?: "5", onValueChange = { p["seconds"] = it.filter { ch -> ch.isDigit() } }, label = { Text("自定义延迟秒数 (1-3600)") }, singleLine = true)
+                        DurationUnitInput(
+                            label = "自定义延迟时长",
+                            totalSeconds = curDelaySec,
+                            minSeconds = 1,
+                            maxSeconds = 86400,
+                            onSecondsChange = { p["seconds"] = it.toString() }
+                        )
                     }
                     NodeType.ACTION_WOL -> {
                         Text("点选已保存的局域网设备，或手动填写 MAC 地址：", fontSize = 11.sp, color = c.green)
@@ -1988,12 +2068,12 @@ private fun NodeParamEditDialogV2(
                         }
                     }
                     NodeType.FILTER_USER_IDLE -> {
-                        OutlinedTextField(
-                            value = p["idleSeconds"] ?: "20",
-                            onValueChange = { p["idleSeconds"] = it.filter { ch -> ch.isDigit() } },
-                            label = { Text("人工空闲保护时长（秒）") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
+                        DurationUnitInput(
+                            label = "人工空闲保护时长",
+                            totalSeconds = p["idleSeconds"]?.toIntOrNull() ?: 20,
+                            minSeconds = 3,
+                            maxSeconds = 3600,
+                            onSecondsChange = { p["idleSeconds"] = it.toString() }
                         )
                         Text("最近这么长时间内如果你在操作手机，本轮自动跳过，绝不打断你。", fontSize = 11.sp, color = c.textSecondary)
                     }
@@ -2083,10 +2163,14 @@ private fun NodeParamEditDialogV2(
                                 Text(if (showOutAdv) "收起恢复检查设置 ▴" else "⚙ 展开后台悄悄检查恢复设置 ▾", fontSize = 11.sp, color = c.textSecondary)
                             }
                             if (showOutAdv) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedTextField(value = p["probeIntervalSeconds"] ?: "60", onValueChange = { p["probeIntervalSeconds"] = it }, label = { Text("检查间隔(秒)") }, singleLine = true, modifier = Modifier.weight(1f))
-                                    OutlinedTextField(value = p["recoverSuccessThreshold"] ?: "1", onValueChange = { p["recoverSuccessThreshold"] = it }, label = { Text("连续正常次数") }, singleLine = true, modifier = Modifier.weight(1f))
-                                }
+                                DurationUnitInput(
+                                    label = "后台探活检查间隔",
+                                    totalSeconds = p["probeIntervalSeconds"]?.toIntOrNull() ?: 60,
+                                    minSeconds = 15,
+                                    maxSeconds = 3600,
+                                    onSecondsChange = { p["probeIntervalSeconds"] = it.toString() }
+                                )
+                                OutlinedTextField(value = p["recoverSuccessThreshold"] ?: "1", onValueChange = { p["recoverSuccessThreshold"] = it }, label = { Text("连续正常几次后切回主通道") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                                 val pm = (p["probeMode"] ?: "LIGHT_PING").uppercase()
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     FilterChip(selected = pm != "REAL_TEST_MSG", onClick = { p["probeMode"] = "LIGHT_PING" }, label = { Text("后台悄悄检查(不刷屏)", fontSize = 11.sp) })
