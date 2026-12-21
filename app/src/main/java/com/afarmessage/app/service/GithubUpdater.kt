@@ -20,10 +20,13 @@ data class GithubReleaseInfo(
 
 object GithubUpdater {
 
-    suspend fun checkLatest(repo: String, mirrorPrefix: String): Result<GithubReleaseInfo> = withContext(Dispatchers.IO) {
+    /** Hardcoded immutable official GitHub Releases source — do not allow external override. */
+    const val OFFICIAL_REPO = "Pearx1n/AfarMessage"
+    const val OFFICIAL_RELEASES_API = "https://api.github.com/repos/$OFFICIAL_REPO/releases/latest"
+
+    suspend fun checkLatest(mirrorPrefix: String = ""): Result<GithubReleaseInfo> = withContext(Dispatchers.IO) {
         runCatching {
-            val cleanRepo = repo.trim().trim('/')
-            val apiUrl = "https://api.github.com/repos/$cleanRepo/releases/latest"
+            val apiUrl = OFFICIAL_RELEASES_API
             val req = Request.Builder()
                 .url(apiUrl)
                 .header("Accept", "application/vnd.github+json")
@@ -45,11 +48,34 @@ object GithubUpdater {
                 if (mirrorPrefix.isNotBlank() && apkUrl.isNotBlank()) {
                     apkUrl = mirrorPrefix.trimEnd('/') + "/" + apkUrl
                 }
-                val cleanTag = tag.removePrefix("v").removePrefix("V")
-                val hasUpdate = cleanTag.isNotBlank() && cleanTag != BuildConfig.VERSION_NAME
+                val hasUpdate = isNewerVersion(tag, BuildConfig.VERSION_NAME)
                 GithubReleaseInfo(tag, body, apkUrl, hasUpdate)
             }
         }
+    }
+
+    /** Semantic version comparison: returns true only when remote > local (e.g. 2.0.2 > 2.0.1; 1.9.1 > 2.0.1 is false). */
+    fun isNewerVersion(remote: String, local: String): Boolean {
+        val rParts = parseVersionSegments(remote)
+        val lParts = parseVersionSegments(local)
+        if (rParts.isEmpty()) return false
+        val len = maxOf(rParts.size, lParts.size)
+        for (i in 0 until len) {
+            val rv = rParts.getOrElse(i) { 0 }
+            val lv = lParts.getOrElse(i) { 0 }
+            if (rv != lv) return rv > lv
+        }
+        return false
+    }
+
+    private fun parseVersionSegments(raw: String): List<Int> {
+        val cleaned = raw.trim()
+            .removePrefix("v")
+            .removePrefix("V")
+            .substringBefore('-')
+            .substringBefore('+')
+        if (cleaned.isBlank()) return emptyList()
+        return cleaned.split('.').map { it.filter { ch -> ch.isDigit() }.toIntOrNull() ?: 0 }
     }
 
     suspend fun downloadAndInstall(context: Context, apkUrl: String): Result<File> = withContext(Dispatchers.IO) {

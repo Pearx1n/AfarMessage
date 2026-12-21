@@ -31,8 +31,18 @@ class AfarAccessibilityService : AccessibilityService() {
         }
     }
 
+    @Volatile
+    var lastUserInteractionAt: Long = 0L
+        private set
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Active polling/reading is driven on-demand by NotificationListener & RhinoJsEngine
+        if (event == null) return
+        val type = event.eventType
+        if (type == AccessibilityEvent.TYPE_VIEW_CLICKED || type == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            if (!com.afarmessage.app.engine.AutomationLocks.fullTextMutex.isLocked) {
+                lastUserInteractionAt = System.currentTimeMillis()
+            }
+        }
     }
 
     override fun onInterrupt() {
@@ -78,6 +88,46 @@ class AfarAccessibilityService : AccessibilityService() {
     }
 
     fun currentForegroundPackage(): String = rootInActiveWindow?.packageName?.toString().orEmpty()
+
+    /** Detect Android / MIUI ANR or "app keeps stopping" system dialog for watched packages. */
+    fun detectTargetAnrOrCrashDialog(targetPackages: List<String>): Boolean {
+        val root = rootInActiveWindow ?: return false
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg != "android" && pkg != "com.android.systemui" && !pkg.contains("miui", true)) return false
+        val texts = mutableListOf<String>()
+        collectAllDialogTexts(root, texts)
+        val joined = texts.joinToString(" ")
+        val isCrashOrAnr = joined.contains("无响应", true) ||
+            joined.contains("已停止运行", true) ||
+            joined.contains("屡次停止运行", true) ||
+            joined.contains("not responding", true) ||
+            joined.contains("keeps stopping", true)
+        if (!isCrashOrAnr) return false
+        if (targetPackages.isEmpty()) return true
+        // Match either package name or its app label in dialog text
+        return targetPackages.any { targetPkg ->
+            val label = runCatching {
+                packageManager.getApplicationLabel(packageManager.getApplicationInfo(targetPkg, 0)).toString()
+            }.getOrDefault("")
+            joined.contains(targetPkg, true) || (label.isNotBlank() && joined.contains(label, true))
+        }
+    }
+
+    fun dismissSystemCrashDialog(): Boolean {
+        return clickByText("关闭应用", exact = false) ||
+            clickByText("确定", exact = false) ||
+            clickByText("Close app", exact = false) ||
+            clickByText("OK", exact = true) ||
+            performBack()
+    }
+
+    private fun collectAllDialogTexts(node: AccessibilityNodeInfo?, out: MutableList<String>) {
+        if (node == null) return
+        node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+        for (i in 0 until node.childCount) {
+            collectAllDialogTexts(node.getChild(i), out)
+        }
+    }
 
     fun lockScreenIfSupported(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

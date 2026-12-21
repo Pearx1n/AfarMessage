@@ -292,4 +292,97 @@ object ChannelSender {
         }
         return postJson(client, url, mapOf("title" to title, "content" to body, "timestamp" to System.currentTimeMillis()), headers)
     }
+
+    /**
+     * Silent connectivity probe (LIGHT_PING) or active test send (REAL_TEST_MSG)
+     * used by ChannelFailoverRouter background recovery & /api/channels/{id}/probe.
+     */
+    suspend fun probe(channel: ChannelConfig, mode: String = "LIGHT_PING"): Result<String> = withContext(Dispatchers.IO) {
+        if (mode.equals("REAL_TEST_MSG", ignoreCase = true)) {
+            return@withContext send(channel, "彼信通道探活", "主用通道「${channel.name}」连通性探活测试", allowEnqueueRetry = false)
+        }
+        val client = resolveClient(channel)
+        val s = channel.settings
+        runCatching {
+            when (channel.type) {
+                ChannelType.BARK -> {
+                    val raw = s["url"]?.trim().orEmpty()
+                    require(raw.isNotBlank()) { "Bark URL 未配置" }
+                    val uri = java.net.URI(raw)
+                    val base = "${uri.scheme}://${uri.authority}"
+                    val req = Request.Builder().url("$base/ping").get().build()
+                    client.newCall(req).execute().use { resp ->
+                        val text = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) throw IllegalStateException("Bark ping HTTP ${resp.code}")
+                        "Bark /ping OK (${text.take(40).ifBlank { "200" }})"
+                    }
+                }
+                ChannelType.SMTP -> {
+                    val host = s["host"]?.trim().orEmpty().ifBlank { "smtp.163.com" }
+                    val port = s["port"]?.trim().orEmpty().ifBlank { "465" }
+                    val user = s["username"]?.trim().orEmpty()
+                    val pass = s["password"]?.trim().orEmpty()
+                    val useSsl = (s["ssl"] ?: "true").equals("true", ignoreCase = true)
+                    require(user.isNotBlank() && pass.isNotBlank()) { "SMTP 凭据未配置" }
+                    val props = Properties().apply {
+                        put("mail.smtp.host", host)
+                        put("mail.smtp.port", port)
+                        put("mail.smtp.auth", "true")
+                        put("mail.smtp.connectiontimeout", "10000")
+                        put("mail.smtp.timeout", "10000")
+                        if (useSsl) {
+                            put("mail.smtp.ssl.enable", "true")
+                            put("mail.smtp.ssl.protocols", "TLSv1.2")
+                            put("mail.smtp.socketFactory.port", port)
+                            put("mail.smtp.socketFactory.class", "javax.net.ssl.SSLSocketFactory")
+                        } else {
+                            put("mail.smtp.starttls.enable", "true")
+                        }
+                    }
+                    val session = Session.getInstance(props)
+                    val transport = session.getTransport("smtp")
+                    transport.connect(host, port.toIntOrNull() ?: 465, user, pass)
+                    transport.close()
+                    "SMTP EHLO+AUTH OK ($host:$port)"
+                }
+                ChannelType.TELEGRAM -> {
+                    val token = s["token"]?.trim().orEmpty()
+                    require(token.isNotBlank()) { "Telegram Token 未配置" }
+                    val apiBase = s["apiBase"]?.trim().orEmpty().ifBlank { "https://api.telegram.org" }.trimEnd('/')
+                    val req = Request.Builder().url("$apiBase/bot$token/getMe").get().build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) throw IllegalStateException("TG getMe HTTP ${resp.code}")
+                        "Telegram getMe OK"
+                    }
+                }
+                ChannelType.NTFY -> {
+                    val server = s["url"]?.trim().orEmpty().ifBlank { "https://ntfy.sh" }.trimEnd('/')
+                    val req = Request.Builder().url("$server/v1/health").get().build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful && resp.code != 404) throw IllegalStateException("ntfy HTTP ${resp.code}")
+                        "ntfy reachability OK (${resp.code})"
+                    }
+                }
+                ChannelType.GOTIFY -> {
+                    val server = s["url"]?.trim().orEmpty().trimEnd('/')
+                    require(server.isNotBlank()) { "Gotify 地址未配置" }
+                    val req = Request.Builder().url("$server/health").get().build()
+                    client.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful && resp.code != 404) throw IllegalStateException("Gotify HTTP ${resp.code}")
+                        "Gotify health OK (${resp.code})"
+                    }
+                }
+                else -> {
+                    val targetUrl = (s["webhook"] ?: s["url"] ?: "").trim()
+                    require(targetUrl.isNotBlank()) { "通道地址未配置" }
+                    val req = Request.Builder().url(targetUrl).head().build()
+                    client.newCall(req).execute().use { resp ->
+                        // Any HTTP response (<500) confirms TCP+TLS+endpoint reachability
+                        if (resp.code >= 500) throw IllegalStateException("Endpoint HTTP ${resp.code}")
+                        "Endpoint reachable (HTTP ${resp.code})"
+                    }
+                }
+            }
+        }
+    }
 }

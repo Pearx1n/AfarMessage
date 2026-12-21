@@ -134,7 +134,11 @@ object ConfigRepository {
             }
         }
 
+        val token = cfg.lanApiToken?.takeIf { it.isNotBlank() }
+            ?: UUID.randomUUID().toString().replace("-", "").take(8).uppercase()
+
         return cfg.copy(
+            lanApiToken = token,
             flows = baseFlows,
             screenWatches = emptyList(),
             dndWindows = cfg.dndWindows ?: emptyList(),
@@ -146,7 +150,11 @@ object ConfigRepository {
             trashFlows = cfg.trashFlows ?: emptyList(),
             trashChannels = cfg.trashChannels ?: emptyList(),
             trashScripts = cfg.trashScripts ?: emptyList(),
-            trashLogs = cfg.trashLogs ?: emptyList()
+            trashLogs = cfg.trashLogs ?: emptyList(),
+            watchdog = cfg.watchdog.copy(
+                githubRepo = com.afarmessage.app.service.GithubUpdater.OFFICIAL_REPO,
+                targetKeepAlive = cfg.watchdog.targetKeepAlive ?: TargetAppKeepAliveConfig()
+            )
         )
     }
 

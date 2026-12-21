@@ -31,6 +31,7 @@ import com.afarmessage.app.engine.ChannelSender
 import com.afarmessage.app.engine.RhinoJsEngine
 import com.afarmessage.app.model.*
 import com.afarmessage.app.service.*
+import com.afarmessage.app.ui.components.afarFloatingShadow
 import com.afarmessage.app.ui.components.rubberVerticalOverscroll
 import com.afarmessage.app.ui.theme.LocalAfarColors
 import kotlinx.coroutines.launch
@@ -80,8 +81,8 @@ private fun SecondaryPageScaffold(
                 .imePadding()
                 .rubberVerticalOverscroll(enabled = !performanceMode)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
             content = content
         )
     }
@@ -135,10 +136,10 @@ fun LogDetailScreen(
         }
     ) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(18.dp),
             color = c.card,
-            border = BorderStroke(1.dp, statusColor.copy(alpha = 0.45f)),
-            modifier = Modifier.fillMaxWidth()
+            border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f)),
+            modifier = Modifier.fillMaxWidth().afarFloatingShadow()
         ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -162,7 +163,7 @@ fun LogDetailScreen(
             }
         }
 
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("执行摘要 / 报错内容", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold)
                 Text(log.detail.ifBlank { "(无)" }, fontSize = 13.sp, color = c.textPrimary)
@@ -170,7 +171,7 @@ fun LogDetailScreen(
         }
 
         if (log.traceJson.isNotBlank()) {
-            Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+            Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("节点执行链路 (Trace)", fontSize = 12.sp, color = c.purple, fontWeight = FontWeight.SemiBold)
                     Text(log.traceJson, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary)
@@ -179,7 +180,7 @@ fun LogDetailScreen(
         }
 
         if (log.rawMessage.isNotBlank()) {
-            Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+            Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("原始消息正文", fontSize = 12.sp, color = c.blue, fontWeight = FontWeight.SemiBold)
                     Text(log.rawMessage, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary)
@@ -221,9 +222,9 @@ fun PermissionsGuideScreen(
         permItems.forEach { item ->
             val stColor = if (item.granted) c.green else if (item.required) c.danger else c.amber
             Surface(
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(18.dp),
                 color = c.card,
-                border = BorderStroke(1.dp, if (item.granted) c.border else stColor.copy(alpha = 0.45f)),
+                border = BorderStroke(1.dp, if (item.granted) c.border else stColor.copy(alpha = 0.4f)),
                 onClick = {
                     if (item.key == "sms" || item.key == "phone" || item.key == "post_notif") {
                         onRequestRuntimePerms()
@@ -231,7 +232,7 @@ fun PermissionsGuideScreen(
                         PermissionChecker.openPermissionPage(ctx, item.key)
                     }
                 },
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().afarFloatingShadow()
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -280,6 +281,13 @@ fun WatchdogSettingsScreen(
     var hbOn by remember { mutableStateOf(wd.heartbeatEnabled) }
     var hbUrl by remember { mutableStateOf(wd.heartbeatUrl) }
     var hbMin by remember { mutableStateOf(wd.heartbeatIntervalMinutes.toString()) }
+    val initKa = wd.safeTargetKeepAlive()
+    var kaEnabled by remember { mutableStateOf(initKa.enabled) }
+    var kaPkgs by remember { mutableStateOf(initKa.targetPackages.joinToString(",")) }
+    var kaInterval by remember { mutableStateOf(initKa.checkIntervalSeconds.toString()) }
+    var kaForceBg by remember { mutableStateOf(initKa.forceBackgroundIfForeground) }
+    var kaRecoverAnr by remember { mutableStateOf(initKa.recoverOnFreezeOrCrash) }
+    var kaGrace by remember { mutableStateOf(initKa.userIdleGraceSeconds.toString()) }
     val bgItem = permItems.firstOrNull { it.key == "battery" }
     val autoItem = permItems.firstOrNull { it.key == "autostart" }
 
@@ -302,7 +310,15 @@ fun WatchdogSettingsScreen(
                                     alertChannelId = alertChId,
                                     heartbeatEnabled = hbOn,
                                     heartbeatUrl = hbUrl.trim(),
-                                    heartbeatIntervalMinutes = hbMin.toIntOrNull() ?: 20
+                                    heartbeatIntervalMinutes = hbMin.toIntOrNull() ?: 20,
+                                    targetKeepAlive = TargetAppKeepAliveConfig(
+                                        enabled = kaEnabled,
+                                        targetPackages = kaPkgs.split(",", "\n", " ").map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
+                                        checkIntervalSeconds = (kaInterval.toIntOrNull() ?: 45).coerceIn(30, 60),
+                                        forceBackgroundIfForeground = kaForceBg,
+                                        recoverOnFreezeOrCrash = kaRecoverAnr,
+                                        userIdleGraceSeconds = (kaGrace.toIntOrNull() ?: 20).coerceIn(5, 120)
+                                    )
                                 )
                             )
                         }
@@ -315,7 +331,7 @@ fun WatchdogSettingsScreen(
             }
         }
     ) {
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("后台与自启动实时状态", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -333,7 +349,7 @@ fun WatchdogSettingsScreen(
             }
         }
 
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("异常告警与恢复通知", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -359,7 +375,38 @@ fun WatchdogSettingsScreen(
             }
         }
 
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("防漏消息守护（防止软件停在聊天页不弹通知）", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold)
+                Surface(shape = RoundedCornerShape(10.dp), color = c.bg, border = BorderStroke(1.dp, Color(0xFFF59E0B).copy(alpha = 0.45f))) {
+                    Text(
+                        "使用提示：需开启无障碍权限，建议用于无锁屏密码的专用备用机。平时在后台零打扰，绝不会自动把软件切到前台。",
+                        fontSize = 11.sp,
+                        color = Color(0xFFF59E0B),
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("开启防漏消息后台巡检", fontSize = 13.sp, color = c.textPrimary)
+                    Switch(checked = kaEnabled, onCheckedChange = { kaEnabled = it })
+                }
+                OutlinedTextField(value = kaPkgs, onValueChange = { kaPkgs = it }, label = { Text("要守护的软件包名（多个用逗号隔开）") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = kaInterval, onValueChange = { kaInterval = it }, label = { Text("检查间隔(30~60秒)") }, singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = kaGrace, onValueChange = { kaGrace = it }, label = { Text("手动操作保护(秒)") }, singleLine = true, modifier = Modifier.weight(1f))
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("软件停在主界面时自动退回桌面", fontSize = 13.sp, color = c.textPrimary)
+                    Switch(checked = kaForceBg, onCheckedChange = { kaForceBg = it })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("软件卡死或闪退弹窗时自动重启", fontSize = 13.sp, color = c.textPrimary)
+                    Switch(checked = kaRecoverAnr, onCheckedChange = { kaRecoverAnr = it })
+                }
+            }
+        }
+
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("外部心跳上报 (Uptime Kuma / Healthchecks)", fontSize = 13.sp, color = c.textPrimary)
@@ -390,7 +437,7 @@ fun KeywordsManagerScreen(
         performanceMode = config.performanceMode,
         onBack = onBack
     ) {
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("新增关键词标签", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold)
                 OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("标签别名 (如 验证码)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -408,8 +455,8 @@ fun KeywordsManagerScreen(
         }
 
         config.keywords.forEach { kw ->
-            Surface(shape = RoundedCornerShape(14.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
+                Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text(kw.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
                         Text(kw.value, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary)
@@ -505,7 +552,7 @@ fun ChannelEditorScreen(
             }
         }
     ) {
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(value = name, onValueChange = { name = it; testOk = false }, label = { Text("通道名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Text("选择推送平台", fontSize = 12.sp, color = c.textSecondary)
@@ -517,7 +564,7 @@ fun ChannelEditorScreen(
             }
         }
 
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("平台参数配置", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold)
                 when (type) {
@@ -596,10 +643,10 @@ fun ChannelEditorScreen(
         }
 
         Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = if (testOk) c.green.copy(alpha = 0.12f) else c.card,
-            border = BorderStroke(1.dp, if (testOk) c.green else if (testMsg.startsWith("×")) c.danger else c.border),
-            modifier = Modifier.fillMaxWidth()
+            shape = RoundedCornerShape(18.dp),
+            color = if (testOk) c.green.copy(alpha = 0.10f) else c.card,
+            border = BorderStroke(1.dp, if (testOk) c.green.copy(alpha = 0.45f) else if (testMsg.startsWith("×")) c.danger.copy(alpha = 0.5f) else c.border),
+            modifier = Modifier.fillMaxWidth().afarFloatingShadow()
         ) {
             Text(
                 testMsg,
@@ -676,7 +723,7 @@ fun ScriptEditorScreen(
             }
         }
     ) {
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("任务名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -686,7 +733,7 @@ fun ScriptEditorScreen(
                 }
             }
         }
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("JS 脚本代码（支持 log / httpGet / httpPostJson / notify / wol / sleep / clickText）", fontSize = 11.sp, color = c.textSecondary)
                 OutlinedTextField(
@@ -698,7 +745,7 @@ fun ScriptEditorScreen(
             }
         }
         if (testOut.isNotBlank()) {
-            Surface(shape = RoundedCornerShape(14.dp), color = c.card, border = BorderStroke(1.dp, if (testOut.startsWith("✓")) c.green else c.danger), modifier = Modifier.fillMaxWidth()) {
+            Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, if (testOut.startsWith("✓")) c.green.copy(alpha = 0.5f) else c.danger.copy(alpha = 0.5f)), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
                 Text(testOut, fontSize = 12.sp, fontFamily = FontFamily.Monospace, color = if (testOut.startsWith("✓")) c.green else c.danger, modifier = Modifier.padding(12.dp))
             }
         }
@@ -741,7 +788,7 @@ fun WolManagerScreen(
         }
 
         if (liveCfg.wolDevices.isNotEmpty()) {
-            Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+            Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("已保存设备（${liveCfg.wolDevices.size} 台）", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold)
                     liveCfg.wolDevices.forEachIndexed { idx, dev ->
@@ -751,30 +798,63 @@ fun WolManagerScreen(
                             else -> Icons.Default.Computer
                         }
                         Surface(shape = RoundedCornerShape(12.dp), color = c.bg, border = BorderStroke(1.dp, c.border)) {
-                            Row(Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Icon(devIcon, contentDescription = null, tint = c.green, modifier = Modifier.size(20.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text("#${idx + 1} · ${dev.name}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
-                                    Text("${dev.mac} · ${dev.hostIp.ifBlank { dev.broadcastIp }}", fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = c.textSecondary)
-                                }
-                                if (dev.hostIp.isNotBlank()) {
-                                    TextButton(onClick = {
-                                        scope.launch {
-                                            status = "正在检测 ${dev.hostIp} ..."
-                                            val online = WolService.pingHost(dev.hostIp)
-                                            status = if (online) "✓ ${dev.name} (${dev.hostIp}) 当前在线！" else "× ${dev.name} 当前未响应"
-                                        }
-                                    }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("检测", fontSize = 11.sp, color = c.blue) }
-                                }
-                                TextButton(onClick = {
-                                    scope.launch {
-                                        val r = WolService.wake(dev.mac, dev.broadcastIp, dev.port)
-                                        status = r.getOrElse { "唤醒失败: ${it.message}" }
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(devIcon, contentDescription = null, tint = c.green, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        "#${idx + 1} · ${dev.name}",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = c.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (dev.hostIp.isNotBlank()) {
+                                        TextButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    status = "正在检测 ${dev.hostIp} ..."
+                                                    val online = WolService.pingHost(dev.hostIp)
+                                                    status = if (online) "✓ ${dev.name} (${dev.hostIp}) 当前在线！" else "× ${dev.name} 当前未响应"
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                            modifier = Modifier.height(28.dp)
+                                        ) { Text("检测", fontSize = 11.sp, color = c.blue) }
                                     }
-                                }, contentPadding = PaddingValues(horizontal = 6.dp)) { Text("唤醒", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold) }
-                                IconButton(onClick = {
-                                    ConfigRepository.updateConfig { it.copy(wolDevices = it.wolDevices.filterNot { d -> d.id == dev.id }) }
-                                }, modifier = Modifier.size(28.dp)) { Icon(Icons.Default.Delete, contentDescription = "删除", tint = c.danger, modifier = Modifier.size(16.dp)) }
+                                    TextButton(
+                                        onClick = {
+                                            scope.launch {
+                                                val r = WolService.wake(dev.mac, dev.broadcastIp, dev.port)
+                                                status = r.getOrElse { "唤醒失败: ${it.message}" }
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(28.dp)
+                                    ) { Text("唤醒", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold) }
+                                    IconButton(
+                                        onClick = {
+                                            ConfigRepository.updateConfig { it.copy(wolDevices = it.wolDevices.filterNot { d -> d.id == dev.id }) }
+                                        },
+                                        modifier = Modifier.size(28.dp)
+                                    ) { Icon(Icons.Default.Delete, contentDescription = "删除", tint = c.danger, modifier = Modifier.size(16.dp)) }
+                                }
+                                Text(
+                                    "${dev.mac}  ·  ${dev.hostIp.ifBlank { dev.broadcastIp }}",
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = c.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
                     }
@@ -782,7 +862,7 @@ fun WolManagerScreen(
             }
         }
 
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     enabled = !scanning,
@@ -819,7 +899,7 @@ fun WolManagerScreen(
             }
         }
 
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("手动添加设备", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold)
                 OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("设备名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -914,7 +994,7 @@ fun ReportSettingsScreen(
             }
         }
     ) {
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("菜单栏实时展示项", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -926,7 +1006,7 @@ fun ReportSettingsScreen(
             }
         }
 
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("周期报告开关", fontSize = 12.sp, color = c.green, fontWeight = FontWeight.SemiBold)
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1017,7 +1097,7 @@ fun ProxySettingsScreen(
             }
         }
     ) {
-        Surface(shape = RoundedCornerShape(16.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = RoundedCornerShape(18.dp), color = c.card, border = BorderStroke(1.dp, c.border), modifier = Modifier.fillMaxWidth().afarFloatingShadow()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {

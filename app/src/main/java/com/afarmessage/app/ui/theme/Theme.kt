@@ -30,11 +30,11 @@ data class AfarColors(
 )
 
 val DarkAfarColors = AfarColors(
-    bg = Color(0xFF000000),
-    card = Color(0xFF121212),
-    cardDisabled = Color(0xFF09090B),
-    border = Color(0x1CFFFFFF),
-    borderDisabled = Color(0x12FFFFFF),
+    bg = Color(0xFF090B0A),
+    card = Color(0xFF151817),
+    cardDisabled = Color(0xFF0E100F),
+    border = Color(0x1EFFFFFF),
+    borderDisabled = Color(0x14FFFFFF),
     textPrimary = Color(0xFFFFFFFF),
     textSecondary = Color(0xFFA1A1AA),
     textMuted = Color(0xFF52525B),
@@ -49,11 +49,11 @@ val DarkAfarColors = AfarColors(
 )
 
 val LightAfarColors = AfarColors(
-    bg = Color(0xFFFFFFFF),
-    card = Color(0xFFFAFAFA),
-    cardDisabled = Color(0xFFF4F4F5),
-    border = Color(0x14000000),
-    borderDisabled = Color(0x0D000000),
+    bg = Color(0xFFF5F5F7),
+    card = Color(0xFFFFFFFF),
+    cardDisabled = Color(0xFFF0F0F3),
+    border = Color(0x16000000),
+    borderDisabled = Color(0x12000000),
     textPrimary = Color(0xFF111111),
     textSecondary = Color(0xFF52525B),
     textMuted = Color(0xFFA1A1AA),
@@ -88,22 +88,34 @@ fun AfarMessageTheme(
         darkColorScheme(
             primary = palette.green,
             onPrimary = Color.Black,
-            secondary = palette.purple,
+            secondary = palette.green,
+            secondaryContainer = palette.green.copy(alpha = 0.22f),
+            onSecondaryContainer = palette.green,
             background = palette.bg,
             surface = palette.card,
+            surfaceVariant = palette.chipBg,
             onBackground = palette.textPrimary,
             onSurface = palette.textPrimary,
+            onSurfaceVariant = palette.textSecondary,
+            outline = Color(0x38FFFFFF),
+            outlineVariant = Color(0x1EFFFFFF),
             error = palette.danger
         )
     } else {
         lightColorScheme(
             primary = palette.green,
             onPrimary = Color.White,
-            secondary = palette.purple,
+            secondary = palette.green,
+            secondaryContainer = palette.green.copy(alpha = 0.14f),
+            onSecondaryContainer = palette.pineGreen,
             background = palette.bg,
             surface = palette.card,
+            surfaceVariant = palette.chipBg,
             onBackground = palette.textPrimary,
             onSurface = palette.textPrimary,
+            onSurfaceVariant = palette.textSecondary,
+            outline = Color(0x36000000),
+            outlineVariant = Color(0x1C000000),
             error = palette.danger
         )
     }

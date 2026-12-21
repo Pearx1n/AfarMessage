@@ -29,24 +29,26 @@ enum class CallEventType(val label: String) {
 }
 
 enum class NodeType(val label: String, val category: String, val dslName: String) {
-    FILTER_TAGS("关键词过滤", "过滤", "filter.tags"),
-    FILTER_LOGIC("复合条件 (AND/OR)", "过滤", "filter.logic"),
-    FILTER_REGEX("正则过滤", "过滤", "filter.regex"),
-    FILTER_TIME_WINDOW("时间段匹配", "过滤", "filter.time"),
-    FILTER_DEDUP("字段去重", "过滤", "filter.dedup"),
-    TEXT_TRUNCATE("内容截断", "加工", "text.truncate"),
-    TEXT_SPLIT_JOIN("换行与追加", "加工", "text.split_join"),
-    TEXT_INSERT("插入内容", "加工", "text.insert"),
-    TEXT_REGEX_REPLACE("正则替换", "加工", "text.regex_replace"),
-    TEXT_REGEX_EXTRACT("正则提取", "加工", "text.regex_extract"),
-    TEXT_FIELD_EXTRACT("字段抽取", "加工", "text.extract"),
-    STAT_COUNT("触发计数", "统计", "stat.count"),
-    FORMAT_TEMPLATE("模板组装", "排版", "format.template"),
-    JS_PROCESS("JS 脚本加工", "脚本", "js.run"),
-    ACTION_DELAY("延迟执行", "动作", "action.delay"),
+    FILTER_TAGS("关键词筛选", "筛选", "filter.tags"),
+    FILTER_LOGIC("同时满足 / 任一满足", "筛选", "filter.logic"),
+    FILTER_REGEX("正则规则筛选", "筛选", "filter.regex"),
+    FILTER_IP_CIDR("IP 与网段筛选", "筛选", "filter.ip_cidr"),
+    FILTER_TIME_WINDOW("按时间段生效", "筛选", "filter.time"),
+    FILTER_DEDUP("信息去重", "筛选", "filter.dedup"),
+    AGGREGATE_CORRELATE("多条消息合并比对", "比对", "agg.correlate"),
+    TEXT_TRUNCATE("字数精简截断", "加工", "text.truncate"),
+    TEXT_SPLIT_JOIN("遇符换行与追加", "加工", "text.split_join"),
+    TEXT_INSERT("插入自定义文字", "加工", "text.insert"),
+    TEXT_REGEX_REPLACE("替换或清洗文字", "加工", "text.regex_replace"),
+    TEXT_REGEX_EXTRACT("提取关键内容", "加工", "text.regex_extract"),
+    TEXT_FIELD_EXTRACT("按字段抽取行", "加工", "text.extract"),
+    STAT_COUNT("累计次数触发", "统计", "stat.count"),
+    FORMAT_TEMPLATE("自定义推送排版", "排版", "format.template"),
+    JS_PROCESS("自动执行脚本", "脚本", "js.run"),
+    ACTION_DELAY("延迟后再执行", "动作", "action.delay"),
     ACTION_WOL("局域网唤醒 (WoL)", "动作", "action.wol"),
-    ACTION_DISCARD("丢弃 / 静默记日志", "动作", "action.discard"),
-    OUTPUT_CHANNEL("渠道输出", "输出", "out.send")
+    ACTION_DISCARD("仅记日志不推送", "动作", "action.discard"),
+    OUTPUT_CHANNEL("发送通知", "输出", "out.send")
 }
 
 enum class ChannelType(val label: String) {
@@ -130,6 +132,7 @@ data class FlowPipeline(
     val targetPackages: List<String> = emptyList(),
     val fullTextNodeId: String = "com.tencent.wework:id/iud",
     val fullTextReturnMode: String? = "SMART",
+    val fullTextMaxRecent: Int? = 3,
     val preFilterKeyword: String = "",
     val nodes: List<FlowNode> = emptyList(),
     val todayCount: Int = 0,
@@ -142,6 +145,7 @@ data class FlowPipeline(
     fun safeSimFilter(): String = simFilter.orEmpty()
     fun safeCallEventTypes(): List<CallEventType> = callEventTypes ?: emptyList()
     fun safeReturnMode(): String = fullTextReturnMode?.ifBlank { "SMART" } ?: "SMART"
+    fun safeFullTextMaxRecent(): Int = (fullTextMaxRecent ?: 3).coerceIn(1, 15)
     fun isScreenWatchCard(): Boolean = sourceType == SourceType.SCREEN_WATCH
 }
 
@@ -184,6 +188,15 @@ data class LogEntry(
     val traceJson: String = ""
 )
 
+data class TargetAppKeepAliveConfig(
+    val enabled: Boolean = false,
+    val targetPackages: List<String> = listOf("com.tencent.wework"),
+    val checkIntervalSeconds: Int = 45,
+    val forceBackgroundIfForeground: Boolean = true,
+    val recoverOnFreezeOrCrash: Boolean = true,
+    val userIdleGraceSeconds: Int = 20
+)
+
 data class WatchdogConfig(
     val lowBatteryEnabled: Boolean = true,
     val lowBatteryThreshold: Int = 20,
@@ -194,8 +207,11 @@ data class WatchdogConfig(
     val heartbeatUrl: String = "",
     val heartbeatIntervalMinutes: Int = 20,
     val githubRepo: String = "Pearx1n/AfarMessage",
-    val githubMirrorPrefix: String = ""
-)
+    val githubMirrorPrefix: String = "",
+    val targetKeepAlive: TargetAppKeepAliveConfig? = null
+) {
+    fun safeTargetKeepAlive(): TargetAppKeepAliveConfig = targetKeepAlive ?: TargetAppKeepAliveConfig()
+}
 
 data class CardExportEnvelope(
     val format: String = "afarmessage-card-v1",
@@ -260,6 +276,7 @@ data class AppConfig(
     val cardLayoutMode: CardLayoutMode = CardLayoutMode.WIDE,
     val lanWebEnabled: Boolean = false,
     val lanWebPort: Int = 8899,
+    val lanApiToken: String? = "",
     val keywords: List<KeywordTag> = emptyList(),
     val channels: List<ChannelConfig> = emptyList(),
     val flows: List<FlowPipeline> = emptyList(),
@@ -291,6 +308,7 @@ data class NodeStepTrace(
 data class PipelineRunResult(
     val flowId: String,
     val passed: Boolean,
+    val held: Boolean = false,
     val finalTitle: String,
     val finalBody: String,
     val traces: List<NodeStepTrace>,

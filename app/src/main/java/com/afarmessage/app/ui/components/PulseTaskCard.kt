@@ -4,9 +4,15 @@ import android.content.Context
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.provider.Settings
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -23,17 +29,29 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.sin
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,6 +61,59 @@ import com.afarmessage.app.model.CardLayoutMode
 import com.afarmessage.app.ui.theme.LocalEnteColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+/** Shared zero-recomposition scroll velocity provider for vertical particle inertia. */
+val LocalListScrollVelocity = compositionLocalOf<() -> Float> { { 0f } }
+
+/**
+ * Apple Store style ultra-soft diffused Gaussian shadow (wide 20dp blur, gentle 6dp downward offset).
+ * Uses native Paint.setShadowLayer so cards float like porcelain above the canvas without harsh Material edges.
+ */
+fun Modifier.appleSoftShadow(
+    color: Color,
+    cornerRadius: Dp = 18.dp,
+    blurRadius: Dp = 20.dp,
+    offsetX: Dp = 1.dp,
+    offsetY: Dp = 6.dp
+): Modifier = this.drawBehind {
+    val shadowColor = color.toArgb()
+    val transparentColor = color.copy(alpha = 0f).toArgb()
+    val radPx = cornerRadius.toPx()
+    val blurPx = blurRadius.toPx()
+    val dxPx = offsetX.toPx()
+    val dyPx = offsetY.toPx()
+    drawIntoCanvas { canvas ->
+        val paint = Paint()
+        val fw = paint.asFrameworkPaint()
+        fw.isAntiAlias = true
+        fw.color = transparentColor
+        fw.setShadowLayer(blurPx, dxPx, dyPx, shadowColor)
+        canvas.nativeCanvas.drawRoundRect(
+            0f, 0f, size.width, size.height,
+            radPx, radPx, fw
+        )
+    }
+}
+
+/**
+ * Standard unified Apple floating-card shadow for top-level primary cards across the App.
+ * Intentionally omitted from nested inner sub-boxes, chips, banners, and inputs to avoid double-shadow clutter.
+ */
+@Composable
+fun Modifier.afarFloatingShadow(
+    cornerRadius: Dp = 18.dp,
+    blurRadius: Dp = 18.dp,
+    offsetY: Dp = 5.dp
+): Modifier {
+    val c = LocalEnteColors.current
+    return this.appleSoftShadow(
+        color = if (c.isDark) Color.Black.copy(alpha = 0.36f) else Color.Black.copy(alpha = 0.068f),
+        cornerRadius = cornerRadius,
+        blurRadius = blurRadius,
+        offsetX = 0.dp,
+        offsetY = offsetY
+    )
+}
 
 fun triggerHaptic(context: Context, strong: Boolean = false) {
     runCatching {
@@ -91,6 +162,7 @@ fun PulseTaskCard(
 ) {
     val ctx = LocalContext.current
     val c = LocalEnteColors.current
+    val scrollVelProvider = LocalListScrollVelocity.current
     val active = enabled && usable
     // T3: Double-layered straight-edge tide rhythm (3.3s, zero wave curves!)
     val tideA = remember { Animatable(0f) }
@@ -152,6 +224,29 @@ fun PulseTaskCard(
 
     val shape = RoundedCornerShape(if (layoutMode == CardLayoutMode.COMPACT) 12.dp else 16.dp)
     val bgColor = if (active) c.card else c.cardDisabled
+
+    // Respect system Reduce Motion (ANIMATOR_DURATION_SCALE == 0) + App performanceMode
+    val reduceMotion = remember(ctx, performanceMode) {
+        performanceMode || runCatching {
+            Settings.Global.getFloat(ctx.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+        }.getOrDefault(false)
+    }
+
+    // Shared screen-space continuous rising firefly clock (22s seamless loop, zero GC)
+    val fireflyPhase = if (active && !reduceMotion) {
+        val inf = rememberInfiniteTransition(label = "fireflyField")
+        inf.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 22_000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "fireflyPhase"
+        ).value
+    } else 0f
+
+    var cardWindowTopY by remember { mutableFloatStateOf(0f) }
 
     SwipeToDismissBox(
         state = dismissState,
@@ -223,12 +318,28 @@ fun PulseTaskCard(
             }
         }
     ) {
-        // Card surface is ALWAYS 100% opaque so swipe background NEVER bleeds through!
+        // Card surface with true Apple-style wide diffused floating shadow (porcelain lift!)
+        val cornerDp = if (layoutMode == CardLayoutMode.COMPACT) 12.dp else 18.dp
+        val appleShadowColor = if (c.isDark) {
+            Color.Black.copy(alpha = if (active) 0.52f else 0.28f)
+        } else {
+            Color.Black.copy(alpha = if (active) 0.095f else 0.045f)
+        }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(shape)
+                .appleSoftShadow(
+                    color = appleShadowColor,
+                    cornerRadius = cornerDp,
+                    blurRadius = if (active) 22.dp else 10.dp,
+                    offsetX = 1.dp,
+                    offsetY = if (active) 6.dp else 2.dp
+                )
+                .clip(RoundedCornerShape(cornerDp))
                 .background(bgColor)
+                .onGloballyPositioned { coords ->
+                    cardWindowTopY = coords.positionInWindow().y
+                }
                 .combinedClickable(
                     onClick = onClick,
                     onLongClick = {
@@ -238,24 +349,132 @@ fun PulseTaskCard(
                 )
         ) {
             Canvas(modifier = Modifier.matchParentSize()) {
-                val radiusPx = (if (layoutMode == CardLayoutMode.COMPACT) 12.dp else 16.dp).toPx()
+                val radiusPx = cornerDp.toPx()
                 val rA = tideA.value; val aA = alphaA.value
                 val rB = tideB.value; val aB = alphaB.value
                 val sweeping = (rA > 0.01f && aA > 0.01f) || (rB > 0.01f && aB > 0.01f)
+                val scrollVel = scrollVelProvider().coerceIn(-520f, 520f)
 
+                // 1. PURE Style 5: Quiet Rising Constellation Stars & Links + Scroll Inertia + Breeze Scatter!
+                if (active && !reduceMotion && size.width > 0f && size.height > 0f) {
+                    val fieldHeightPx = 1750f
+                    val breezeFrontX = if (sweeping) size.width * maxOf(rA, rB) else -1f
+                    val breezeStrength = maxOf(aA, aB)
+                    val starColor = if (c.isDark) {
+                        Color(
+                            red = (accentColor.red + 0.34f).coerceAtMost(1f),
+                            green = (accentColor.green + 0.34f).coerceAtMost(1f),
+                            blue = (accentColor.blue + 0.34f).coerceAtMost(1f),
+                            alpha = 1f
+                        )
+                    } else accentColor
+
+                    val ptsX = FloatArray(24)
+                    val ptsY = FloatArray(24)
+                    val ptsA = FloatArray(24)
+                    var ptsCount = 0
+
+                    for (i in 0 until 24) {
+                        val s1 = ((i * 37 + 13) % 100) / 100f
+                        val s2 = ((i * 61 + 29) % 100) / 100f
+                        val speedMul = 1f + (i % 3) * 0.22f
+                        val scrollShift = scrollVel * (0.09f + (i % 3) * 0.025f)
+                        val globalY = (((s2 - fireflyPhase * speedMul) % 1f + 1f) % 1f) * fieldHeightPx + scrollShift
+                        val localY = globalY - (cardWindowTopY % fieldHeightPx)
+                        val yInCard = when {
+                            localY in -12f..(size.height + 12f) -> localY
+                            (localY + fieldHeightPx) in -12f..(size.height + 12f) -> localY + fieldHeightPx
+                            (localY - fieldHeightPx) in -12f..(size.height + 12f) -> localY - fieldHeightPx
+                            else -> continue
+                        }
+
+                        // Distributed mainly across the open blank area (0.44..0.94)
+                        val baseXFrac = if (i % 4 != 0) (0.44f + s1 * 0.49f) else (0.14f + s1 * 0.30f)
+                        val swayPx = sin((fireflyPhase * 2f * PI * (2 + i % 3) + i * 1.1).toDouble()).toFloat() * 7.dp.toPx()
+                        var px = size.width * baseXFrac + swayPx
+
+                        var windBoost = 0f
+                        if (breezeFrontX > 0f) {
+                            val dist = abs(px - breezeFrontX)
+                            val band = 82.dp.toPx()
+                            if (dist < band) {
+                                val f = (1f - dist / band) * breezeStrength
+                                px += f * 48.dp.toPx()
+                                windBoost = f
+                            } else if (px < breezeFrontX) {
+                                val trail = (1f - ((breezeFrontX - px) / size.width).coerceIn(0f, 1f)) * breezeStrength
+                                px += trail * 20.dp.toPx()
+                                windBoost = trail * 0.45f
+                            }
+                        }
+
+                        val edgeDist = minOf(yInCard, size.height - yInCard)
+                        val edgeAlpha = (edgeDist / 12.dp.toPx()).coerceIn(0f, 1f)
+                        val twinkle = 0.58f + 0.42f * sin((fireflyPhase * 2f * PI * (5 + i % 4) + i * 1.7).toDouble()).toFloat()
+                        val baseVis = if (c.isDark) 0.56f else 0.50f
+                        val alpha = ((baseVis + (i % 3) * 0.08f) * twinkle + windBoost * 0.32f).coerceAtMost(0.92f) * edgeAlpha
+                        if (alpha <= 0.04f) continue
+
+                        if (ptsCount < 24) {
+                            ptsX[ptsCount] = px
+                            ptsY[ptsCount] = yInCard
+                            ptsA[ptsCount] = alpha
+                            ptsCount++
+                        }
+
+                        // Crisp constellation star node (no blurry halo — pure Style 5!)
+                        val nodeR = (1.5f + (i % 3) * 0.38f + windBoost * 0.45f).dp.toPx()
+                        drawCircle(
+                            color = starColor.copy(alpha = alpha),
+                            radius = nodeR,
+                            center = Offset(px, yInCard)
+                        )
+                    }
+
+                    // Constellation lines softly connecting nearby rising stars inside the same card
+                    val maxLinkDist = 72.dp.toPx()
+                    for (a in 0 until ptsCount) {
+                        for (b in a + 1 until ptsCount) {
+                            val d = hypot(ptsX[a] - ptsX[b], ptsY[a] - ptsY[b])
+                            if (d < maxLinkDist) {
+                                val linkAlpha = (1f - d / maxLinkDist) * minOf(ptsA[a], ptsA[b]) * 0.52f
+                                if (linkAlpha > 0.02f) {
+                                    drawLine(
+                                        color = accentColor.copy(alpha = linkAlpha),
+                                        start = Offset(ptsX[a], ptsY[a]),
+                                        end = Offset(ptsX[b], ptsY[b]),
+                                        strokeWidth = 0.9.dp.toPx(),
+                                        cap = StrokeCap.Round
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Soft breeze sweep + hairline progress bar on card activation
                 if (rA > 0.01f && aA > 0.01f) {
                     val wA = (size.width * rA).coerceAtLeast(1f)
                     drawRect(
                         brush = Brush.horizontalGradient(
                             colors = listOf(
-                                accentColor.copy(alpha = 0.02f * aA),
-                                accentColor.copy(alpha = 0.16f * aA),
-                                accentColor.copy(alpha = 0.32f * aA)
+                                accentColor.copy(alpha = 0.01f * aA),
+                                accentColor.copy(alpha = 0.12f * aA),
+                                accentColor.copy(alpha = 0.24f * aA)
                             ),
                             startX = 0f,
                             endX = wA
                         ),
                         size = Size(wA, size.height)
+                    )
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(accentColor.copy(alpha = 0.06f * aA), accentColor.copy(alpha = 0.78f * aA)),
+                            startX = 0f,
+                            endX = wA
+                        ),
+                        topLeft = Offset(0f, size.height - 2.2.dp.toPx()),
+                        size = Size(wA, 2.2.dp.toPx())
                     )
                 }
                 if (rB > 0.01f && aB > 0.01f) {
@@ -264,13 +483,23 @@ fun PulseTaskCard(
                         brush = Brush.horizontalGradient(
                             colors = listOf(
                                 Color.Transparent,
-                                accentColor.copy(alpha = 0.12f * aB),
-                                Color.White.copy(alpha = 0.34f * aB)
+                                accentColor.copy(alpha = 0.09f * aB),
+                                Color.White.copy(alpha = 0.24f * aB)
                             ),
                             startX = 0f,
                             endX = wB
                         ),
                         size = Size(wB, size.height)
+                    )
+                }
+
+                // Subtle top specular rim highlight enhancing the floating-above-screen feel
+                if (active) {
+                    drawLine(
+                        color = Color.White.copy(alpha = 0.11f),
+                        start = Offset(radiusPx, 0.8.dp.toPx()),
+                        end = Offset(size.width - radiusPx, 0.8.dp.toPx()),
+                        strokeWidth = 0.8.dp.toPx()
                     )
                 }
 

@@ -56,6 +56,12 @@ import com.afarmessage.app.service.*
 import com.afarmessage.app.ui.components.AppRoute
 import com.afarmessage.app.ui.components.BookPageRouter
 import com.afarmessage.app.ui.components.EnteCardBottomSheet
+import com.afarmessage.app.ui.components.afarFloatingShadow
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.geometry.Offset
+import com.afarmessage.app.ui.components.LocalListScrollVelocity
 import com.afarmessage.app.ui.components.PulseTaskCard
 import com.afarmessage.app.ui.components.RecycleBinPiPDialog
 import com.afarmessage.app.ui.components.ReportServiceDialog
@@ -370,24 +376,32 @@ fun MainScreen(
                             )
                         }
                     }
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = c.bg,
+                        border = BorderStroke(1.dp, if (config.dndEnabled) c.green.copy(alpha = 0.45f) else c.border),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("夜间免打扰 (23:00–07:00)", fontSize = 13.sp, color = c.textPrimary)
-                            Text("开启后非紧急卡片自动静默降级推送", fontSize = 10.sp, color = c.textSecondary)
-                        }
-                        Switch(
-                            checked = config.dndEnabled,
-                            onCheckedChange = { on ->
-                                ConfigRepository.updateConfig { cfg ->
-                                    val wins = if (cfg.dndWindows.isNullOrEmpty()) listOf(DndWindow()) else cfg.dndWindows
-                                    cfg.copy(dndEnabled = on, dndWindows = wins)
-                                }
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("夜间免打扰 (23:00–07:00)", fontSize = 13.sp, fontWeight = FontWeight.Medium, color = c.textPrimary)
+                                Text("开启后非紧急卡片自动静默降级推送", fontSize = 11.sp, color = c.textSecondary)
                             }
-                        )
+                            Switch(
+                                checked = config.dndEnabled,
+                                onCheckedChange = { on ->
+                                    ConfigRepository.updateConfig { cfg ->
+                                        val wins = if (cfg.dndWindows.isNullOrEmpty()) listOf(DndWindow()) else cfg.dndWindows
+                                        cfg.copy(dndEnabled = on, dndWindows = wins)
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(checkedTrackColor = c.green, checkedThumbColor = Color.White)
+                            )
+                        }
                     }
 
                     HorizontalDivider(color = c.border, modifier = Modifier.padding(vertical = 6.dp))
@@ -476,6 +490,14 @@ fun MainScreen(
                                     fontFamily = FontFamily.Monospace,
                                     color = if (config.lanWebEnabled) c.green else c.textSecondary
                                 )
+                                if (config.lanWebEnabled && !config.lanApiToken.isNullOrBlank()) {
+                                    Text(
+                                        "API Token: ${config.lanApiToken}",
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = c.textSecondary
+                                    )
+                                }
                             }
                             Switch(
                                 checked = config.lanWebEnabled,
@@ -730,7 +752,8 @@ fun MainScreen(
                         },
                         containerColor = c.green,
                         contentColor = Color.Black,
-                        shape = RoundedCornerShape(16.dp)
+                        shape = RoundedCornerShape(16.dp),
+                        elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 7.dp, pressedElevation = 10.dp)
                     ) {
                         Icon(Icons.Default.Add, contentDescription = "展开菜单", modifier = Modifier.rotate(fabRotation))
                     }
@@ -741,29 +764,33 @@ fun MainScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(padding)
-                    .padding(horizontal = 16.dp)
             ) {
                 // Separated 3-Mode Toolbar: [Left Mode Switcher] | [Right Sub-category Chips with Icons]
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Box {
                         Surface(
                             shape = CircleShape,
-                            color = c.pineGreen.copy(alpha = 0.22f),
-                            border = BorderStroke(1.dp, c.green.copy(alpha = 0.45f)),
+                            color = c.card,
+                            border = BorderStroke(1.dp, c.border),
+                            modifier = Modifier.afarFloatingShadow(
+                                cornerRadius = 20.dp,
+                                blurRadius = 10.dp,
+                                offsetY = 3.dp
+                            ),
                             onClick = { modeDropdownExpanded = true }
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
                             ) {
                                 Icon(toolbarMode.icon, contentDescription = null, tint = c.green, modifier = Modifier.size(14.dp))
-                                Text(toolbarMode.label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.green)
-                                Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = c.green, modifier = Modifier.size(16.dp))
+                                Text(toolbarMode.label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                                Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = c.textSecondary, modifier = Modifier.size(16.dp))
                             }
                         }
                         DropdownMenu(expanded = modeDropdownExpanded, onDismissRequest = { modeDropdownExpanded = false }) {
@@ -832,13 +859,39 @@ fun MainScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // Main Content Body with tactile rubber-band overscroll
+                // Track vertical scroll velocity for firefly directional inertia (read only inside Canvas draw)
+                var listScrollVel by remember { mutableFloatStateOf(0f) }
+                LaunchedEffect(Unit) {
+                    while (true) {
+                        kotlinx.coroutines.delay(16L)
+                        if (kotlin.math.abs(listScrollVel) > 0.5f) {
+                            listScrollVel *= 0.85f
+                        } else if (listScrollVel != 0f) {
+                            listScrollVel = 0f
+                        }
+                    }
+                }
+                val scrollInertiaConn = remember {
+                    object : NestedScrollConnection {
+                        override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                            val dy = consumed.y
+                            if (kotlin.math.abs(dy) > 0.2f) {
+                                listScrollVel = (listScrollVel + dy * 12f).coerceIn(-520f, 520f)
+                            }
+                            return Offset.Zero
+                        }
+                    }
+                }
+
+                // Main Content Body with tactile rubber-band overscroll + unclipped Apple shadow padding!
+                CompositionLocalProvider(LocalListScrollVelocity provides { listScrollVel }) {
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
+                        .nestedScroll(scrollInertiaConn)
                         .rubberVerticalOverscroll(enabled = !config.performanceMode),
-                    verticalArrangement = Arrangement.spacedBy(if (config.cardLayoutMode == CardLayoutMode.COMPACT) 6.dp else 10.dp),
-                    contentPadding = PaddingValues(bottom = 86.dp)
+                    verticalArrangement = Arrangement.spacedBy(if (config.cardLayoutMode == CardLayoutMode.COMPACT) 10.dp else 16.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp)
                 ) {
                     when (toolbarMode) {
                         TopToolbarMode.LOGS -> {
@@ -888,11 +941,12 @@ fun MainScreen(
                                 val (catLabel, catColor) = colorForLogCategory(log.category)
                                 val checked = log.id in selectedLogIds
                                 Surface(
-                                    shape = RoundedCornerShape(14.dp),
+                                    shape = RoundedCornerShape(18.dp),
                                     color = if (checked) c.green.copy(alpha = 0.08f) else c.card,
                                     border = BorderStroke(1.dp, if (checked) c.green else if (log.success) c.border else c.danger.copy(alpha = 0.4f)),
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .afarFloatingShadow(cornerRadius = 18.dp, blurRadius = 18.dp, offsetY = 5.dp)
                                         .combinedClickable(
                                             onClick = {
                                                 if (logMultiSelect) {
@@ -1091,6 +1145,7 @@ fun MainScreen(
                         }
                     }
                 }
+                }
             }
         }
     }
@@ -1141,16 +1196,17 @@ fun MainScreen(
         var title by remember { mutableStateOf(f.name) }
         AlertDialog(
             onDismissRequest = { quickRenameFlow = null },
+            shape = RoundedCornerShape(20.dp),
             containerColor = c.card,
-            title = { Text("修改卡片名称", color = c.textPrimary, fontSize = 15.sp) },
-            text = { OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("卡片名称") }, singleLine = true) },
+            title = { Text("修改卡片名称", color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = { OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("卡片名称") }, singleLine = true, modifier = Modifier.fillMaxWidth()) },
             confirmButton = {
                 TextButton(onClick = {
                     ConfigRepository.updateConfig { cfg -> cfg.copy(flows = cfg.flows.map { if (it.id == f.id) it.copy(name = title.ifBlank { f.name }) else it }) }
                     quickRenameFlow = null
-                }) { Text("保存") }
+                }) { Text("保存", color = c.green, fontWeight = FontWeight.SemiBold) }
             },
-            dismissButton = { TextButton(onClick = { quickRenameFlow = null }) { Text("取消") } }
+            dismissButton = { TextButton(onClick = { quickRenameFlow = null }) { Text("取消", color = c.textSecondary) } }
         )
     }
 
@@ -1237,16 +1293,41 @@ fun MainScreen(
     if (showLangDialog) {
         val curLang = LocaleHelper.getSavedLanguage(ctx)
         var picked by remember { mutableStateOf(curLang) }
+        val langOptions = listOf(
+            Triple("SYSTEM", "跟随系统", "自动匹配手机系统语言与桌面名称"),
+            Triple("ZH", "简体中文", "界面显示中文，桌面图标显示「彼信」"),
+            Triple("EN", "English", "English UI, launcher icon shows \"AfarMessage\"")
+        )
         AlertDialog(
             onDismissRequest = { showLangDialog = false },
+            shape = RoundedCornerShape(20.dp),
             containerColor = c.card,
-            title = { Text("语言 / Language", color = c.textPrimary, fontSize = 16.sp) },
+            title = { Text("语言 / Language", color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("切换语言后将同步更新桌面图标名称（中文显示「彼信」，英文显示「AfarMessage」），桌面刷新约需 2–5 秒。", fontSize = 12.sp, color = c.textSecondary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("ZH" to "简体中文 (彼信)", "EN" to "English (AfarMessage)", "SYSTEM" to "跟随系统").forEach { (code, lbl) ->
-                            FilterChip(selected = picked == code, onClick = { picked = code }, label = { Text(lbl, fontSize = 11.sp) })
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("切换后将同步刷新桌面图标名称（桌面刷新约需 2–5 秒）。", fontSize = 12.sp, color = c.textSecondary)
+                    langOptions.forEach { (code, titleLbl, subLbl) ->
+                        val isSel = picked == code
+                        Surface(
+                            onClick = { picked = code },
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSel) c.green.copy(alpha = 0.14f) else c.bg,
+                            border = BorderStroke(1.dp, if (isSel) c.green else c.border),
+                            modifier = Modifier.fillMaxWidth().height(60.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(titleLbl, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = if (isSel) c.green else c.textPrimary)
+                                    Text(subLbl, fontSize = 11.sp, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                if (isSel) {
+                                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = c.green, modifier = Modifier.size(20.dp))
+                                }
+                            }
                         }
                     }
                 }
@@ -1264,23 +1345,24 @@ fun MainScreen(
                     showLangDialog = false
                     Toast.makeText(ctx, "✓ 已切换语言，桌面图标名称将在数秒内同步刷新", Toast.LENGTH_LONG).show()
                     (ctx as? android.app.Activity)?.recreate()
-                }) { Text("确认切换", color = c.green) }
+                }) { Text("确认切换", color = c.green, fontWeight = FontWeight.SemiBold) }
             },
-            dismissButton = { TextButton(onClick = { showLangDialog = false }) { Text("取消") } }
+            dismissButton = { TextButton(onClick = { showLangDialog = false }) { Text("取消", color = c.textSecondary) } }
         )
     }
 
     // ==================== BUILT-IN GITHUB AUTO-UPDATE (NO MANUAL REPO INPUT!) ====================
     if (showUpdateDialog) {
-        val builtInRepo = "Pearx1n/AfarMessage"
+        val builtInRepo = GithubUpdater.OFFICIAL_REPO
         var mirror by remember { mutableStateOf(config.watchdog.githubMirrorPrefix) }
-        var status by remember { mutableStateOf("当前版本：v${BuildConfig.VERSION_NAME}\n官方仓库：github.com/$builtInRepo") }
+        var status by remember { mutableStateOf("当前版本：v${BuildConfig.VERSION_NAME}") }
         var latestInfo by remember { mutableStateOf<GithubReleaseInfo?>(null) }
 
         AlertDialog(
             onDismissRequest = { showUpdateDialog = false },
+            shape = RoundedCornerShape(20.dp),
             containerColor = c.card,
-            title = { Text("检查更新 · GitHub", color = c.textPrimary, fontSize = 16.sp) },
+            title = { Text("检查更新", color = c.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(status, fontSize = 12.sp, color = c.textSecondary)
@@ -1301,15 +1383,19 @@ fun MainScreen(
             confirmButton = {
                 TextButton(onClick = {
                     ConfigRepository.updateConfig { it.copy(watchdog = it.watchdog.copy(githubRepo = builtInRepo, githubMirrorPrefix = mirror.trim())) }
-                    status = "正在连接 GitHub Releases..."
+                    status = "正在检查最新版本..."
                     scope.launch {
-                        val res = GithubUpdater.checkLatest(builtInRepo, mirror)
+                        val res = GithubUpdater.checkLatest(mirror)
                         if (res.isSuccess) {
                             val info = res.getOrThrow()
                             latestInfo = info
-                            status = if (info.hasUpdate) "发现新版本 ${info.tagName}\n${info.changelog.take(150)}" else "已是最新版本 (${info.tagName})"
+                            status = if (info.hasUpdate) {
+                                "发现新版本 ${info.tagName}\n${info.changelog.take(150)}"
+                            } else {
+                                "当前已是最新版本 (v${BuildConfig.VERSION_NAME})"
+                            }
                         } else {
-                            status = "暂无正式 Release 或网络受限：${res.exceptionOrNull()?.message}"
+                            status = "暂无正式版本或网络受限：${res.exceptionOrNull()?.message}"
                         }
                     }
                 }) { Text("立即检查") }
@@ -1399,10 +1485,10 @@ private fun FlowCardItem(
 private fun FabDrawerPill(label: String, icon: ImageVector, tint: Color, onClick: () -> Unit) {
     val c = LocalEnteColors.current
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
         color = c.card,
         border = BorderStroke(1.dp, c.border),
-        shadowElevation = 8.dp,
+        modifier = Modifier.afarFloatingShadow(cornerRadius = 16.dp, blurRadius = 14.dp, offsetY = 4.dp),
         onClick = onClick
     ) {
         Row(

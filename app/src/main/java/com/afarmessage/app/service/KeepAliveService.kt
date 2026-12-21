@@ -25,6 +25,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import okhttp3.Request
 
 class KeepAliveService : Service() {
@@ -107,6 +108,70 @@ class KeepAliveService : Service() {
                     runCatching { runScreenWatchCycle() }
                 }
                 delay(2_000L)
+            }
+        }
+
+        // Non-intrusive TargetAppKeepAlive loop (30~60s read-only foreground & ANR check)
+        scope.launch {
+            delay(25_000L)
+            while (isActive) {
+                val ka = ConfigRepository.config.value.watchdog.safeTargetKeepAlive()
+                val waitSec = ka.checkIntervalSeconds.coerceIn(30, 60)
+                if (ka.enabled && ka.targetPackages.isNotEmpty()) {
+                    runCatching { runTargetAppKeepAliveCheck(ka) }
+                }
+                delay(waitSec * 1000L)
+            }
+        }
+    }
+
+    private suspend fun runTargetAppKeepAliveCheck(ka: com.afarmessage.app.model.TargetAppKeepAliveConfig) {
+        if (com.afarmessage.app.engine.AutomationLocks.fullTextMutex.isLocked) return
+        com.afarmessage.app.engine.AutomationLocks.fullTextMutex.withLock {
+            val a11y = AfarAccessibilityService.instance ?: return
+            val now = System.currentTimeMillis()
+            if (now - a11y.lastUserInteractionAt < ka.userIdleGraceSeconds.coerceAtLeast(5) * 1000L) {
+                return
+            }
+
+            // 1. ANR / Crash dialog recovery ONLY when abnormal (never pulls normal background app to foreground)
+            if (ka.recoverOnFreezeOrCrash && a11y.detectTargetAnrOrCrashDialog(ka.targetPackages)) {
+                a11y.dismissSystemCrashDialog()
+                delay(400L)
+                for (pkg in ka.targetPackages) {
+                    val launched = runCatching {
+                        packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }?.let { startActivity(it); true } ?: false
+                    }.getOrDefault(false)
+                    if (launched) {
+                        delay(2000L)
+                        a11y.performHome()
+                    }
+                }
+                ConfigRepository.addLog(
+                    LogEntry(
+                        category = "WATCHDOG",
+                        title = "目标 App 异常恢复",
+                        detail = "检测到目标 App 卡死/停止运行弹窗，已自动重启并切回后台",
+                        success = true
+                    )
+                )
+                return
+            }
+
+            // 2. Foreground occupation guard: push target app back to Home so system notification bar fires
+            val fgPkg = a11y.currentForegroundPackage()
+            if (fgPkg.isNotBlank() && fgPkg in ka.targetPackages && ka.forceBackgroundIfForeground) {
+                a11y.performHome()
+                ConfigRepository.addLog(
+                    LogEntry(
+                        category = "WATCHDOG",
+                        title = "防前台占位切回后台",
+                        detail = "检测到 $fgPkg 停留在前台主页面，已强制切回后台保障通知栏转发",
+                        success = true
+                    )
+                )
             }
         }
     }

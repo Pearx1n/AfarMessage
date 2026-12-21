@@ -44,14 +44,14 @@ object RhinoJsEngine {
         val error: String = ""
     )
 
-    fun runScript(script: String, inputText: String = "", taskName: String = "JS脚本"): JsRunResult {
+    fun runScript(script: String, inputText: String = "", taskName: String = "JS脚本", dryRun: Boolean = false): JsRunResult {
         val logs = mutableListOf<String>()
         val rhino = timeoutFactory.enterContext()
         return try {
             rhino.optimizationLevel = -1 // Required on Android (Dalvik/ART)
             val scope = rhino.initStandardObjects()
 
-            val bridge = JsBridge(logs)
+            val bridge = JsBridge(logs, dryRun)
             ScriptableObject.putProperty(scope, "inputText", inputText)
             ScriptableObject.putProperty(scope, "_b", RhinoContext.javaToJS(bridge, scope))
 
@@ -73,6 +73,11 @@ object RhinoJsEngine {
                 function httpPostJson(url, bodyStr, headersJson) { return _b.httpPostJson(String(url), String(bodyStr), headersJson ? String(headersJson) : "{}"); }
                 function wol(mac, broadcastIp) { return _b.wol(String(mac), broadcastIp ? String(broadcastIp) : "255.255.255.255"); }
                 function notify(channelName, title, body) { return _b.notify(String(channelName), String(title), String(body)); }
+                function kvGet(key) { return _b.kvGet(String(key)); }
+                function kvSet(key, val, ttlSec) { _b.kvSet(String(key), String(val), ttlSec ? Number(ttlSec) : 0); }
+                function kvDelete(key) { return _b.kvDelete(String(key)); }
+                function ipInCidr(text, rules) { return _b.ipInCidr(String(text), String(rules)); }
+                function extractIps(text) { return _b.extractIps(String(text)); }
             """.trimIndent()
 
             rhino.evaluateString(scope, prelude, "prelude.js", 1, null)
@@ -88,7 +93,15 @@ object RhinoJsEngine {
         }
     }
 
-    class JsBridge(private val logs: MutableList<String>) {
+    class JsBridge(private val logs: MutableList<String>, private val dryRun: Boolean = false) {
+        private val kvNs = if (dryRun) "test:js:" else "js:"
+
+        fun kvGet(key: String): String = com.afarmessage.app.data.StateStore.kvGet(key, kvNs)
+        fun kvSet(key: String, value: String, ttlSec: Int = 0) = com.afarmessage.app.data.StateStore.kvSet(key, value, ttlSec, kvNs)
+        fun kvDelete(key: String): Boolean = com.afarmessage.app.data.StateStore.kvDelete(key, kvNs)
+        fun ipInCidr(text: String, rules: String): Boolean = IpCidrMatcher.matchText(text, rules).matched
+        fun extractIps(text: String): String = IpCidrMatcher.extractIpTokens(text).joinToString(",")
+
         fun log(msg: String) {
             logs.add(msg)
         }

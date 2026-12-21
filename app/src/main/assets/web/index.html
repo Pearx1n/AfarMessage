@@ -30,6 +30,7 @@
     .card { background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:12px 14px; margin-bottom:10px; cursor:pointer; transition:border-color .18s; }
     .card:hover, .card.sel { border-color:var(--grn); }
     .card.pass { border-color:var(--grn); box-shadow:0 0 16px rgba(29,185,84,0.18); }
+    .card.hold { border-color:var(--amb); box-shadow:0 0 16px rgba(245,158,11,0.22); }
     .card.drop { border-color:var(--red); box-shadow:0 0 16px rgba(239,68,68,0.22); }
     .card.bypassed { opacity:.45; border-style:dashed; }
     .row { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
@@ -54,8 +55,9 @@
       <span class="pill" id="telPill">连接中...</span>
     </div>
     <div class="row">
+      <input id="apiTokenInput" placeholder="输入 API Token" style="width:140px;margin:0;padding:5px 8px;" onchange="localStorage.setItem('afar_token', this.value.trim()); loadAll()" />
+      <button class="btn" onclick="clearTestState()">🧹 清空测试缓存</button>
       <button class="btn" onclick="loadAll()">刷新状态</button>
-      <a class="btn" href="/api/config/export" download="AfarMessage-backup.afarm" style="text-decoration:none">导出 .afarm</a>
       <button class="btn btn-g" onclick="runFlowTest()">▶ 试跑当前流程</button>
     </div>
   </div>
@@ -100,17 +102,16 @@
           <div id="nodeInspector"></div>
           <div style="border-top:1px solid var(--bd);padding-top:12px;margin-top:8px;">
             <label>试跑样本消息</label>
-            <textarea id="sampleMsg" rows="5">【服务器告警】CPU 使用率过高
-告警机房：示例机房A
-告警时间：2026-01-01 08:00:00
-alert_id: 1001,
-rule_code: demo-a1b2c3d4,</textarea>
+            <textarea id="sampleMsg" rows="5">【快递通知】您的包裹状态更新
+订单号：SF202601018888
+站点：北京中转站
+状态：已派送</textarea>
             <label>试跑输出结果</label>
             <pre id="testPreview">点击右上角「▶ 试跑当前流程」</pre>
           </div>
           <div style="border-top:1px solid var(--bd);padding-top:12px;margin-top:12px;">
-            <label>彼信规范代码行 (DSL 导入 / 导出)</label>
-            <textarea id="dslBox" rows="6" placeholder="粘贴符合规范的 DSL 代码一键生成节点..."></textarea>
+            <label>规则口令（复制 / 粘贴一键分享规则）</label>
+            <textarea id="dslBox" rows="6" placeholder="粘贴规则口令一键生成卡片积木..."></textarea>
             <div class="row"><button class="btn btn-g" onclick="importDsl()">导入生成节点</button><span id="dslStatus" style="font-size:11px;color:var(--grn)"></span></div>
           </div>
         </div>
@@ -184,13 +185,25 @@ rule_code: demo-a1b2c3d4,</textarea>
   </div>
 
   <script>
-    let cfg = null, logs = [], activeFlowId = null, selNodeIdx = null, traces = {}, logCat = 'ALL';
+    let cfg = null, logs = [], channelHealth = {}, activeFlowId = null, selNodeIdx = null, traces = {}, logCat = 'ALL';
     const TYPES = [
-      ['FILTER_TAGS','关键词过滤'],['FILTER_LOGIC','复合条件(AND/OR)'],['FILTER_REGEX','正则过滤'],
-      ['FILTER_DEDUP','字段去重'],['TEXT_TRUNCATE','内容截断'],['TEXT_SPLIT_JOIN','换行与追加'],
-      ['TEXT_REGEX_REPLACE','正则替换'],['TEXT_REGEX_EXTRACT','正则提取'],['TEXT_FIELD_EXTRACT','字段抽取'],
-      ['STAT_COUNT','触发计数'],['FORMAT_TEMPLATE','模板组装'],['JS_PROCESS','JS加工'],['ACTION_WOL','局域网唤醒'],['OUTPUT_CHANNEL','渠道输出']
+      ['FILTER_TAGS','关键词筛选'],['FILTER_IP_CIDR','IP 与网段筛选'],['FILTER_LOGIC','同时满足 / 任一满足'],['FILTER_REGEX','正则规则筛选'],
+      ['FILTER_TIME_WINDOW','按时间段生效'],['FILTER_DEDUP','信息去重'],['AGGREGATE_CORRELATE','多条消息合并比对'],
+      ['TEXT_INSERT','插入自定义文字'],['TEXT_TRUNCATE','字数精简截断'],['TEXT_SPLIT_JOIN','遇符换行与追加'],
+      ['TEXT_REGEX_REPLACE','替换或清洗文字'],['TEXT_REGEX_EXTRACT','提取关键内容'],['TEXT_FIELD_EXTRACT','按字段抽取行'],
+      ['STAT_COUNT','累计次数触发'],['FORMAT_TEMPLATE','自定义推送排版'],['JS_PROCESS','自动执行脚本'],['ACTION_DELAY','延迟后再执行'],['ACTION_WOL','局域网唤醒 (WoL)'],['OUTPUT_CHANNEL','发送通知']
     ];
+    function getToken() { return (document.getElementById('apiTokenInput')?.value || localStorage.getItem('afar_token') || '').trim(); }
+    function apiFetch(url, opts = {}) {
+      const headers = Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, opts.headers || {});
+      const tk = getToken();
+      if (tk) headers['Authorization'] = 'Bearer ' + tk;
+      return fetch(url, Object.assign({}, opts, { headers }));
+    }
+    async function clearTestState() {
+      const r = await apiFetch('/api/state/clear', { method:'POST', body: JSON.stringify({ scope:'test' }) }).then(x => x.json());
+      alert(r.ok ? `已清空测试聚合缓存 (${r.cleared} 条)` : (r.error || '清空失败'));
+    }
 
     function switchView(v) {
       document.querySelectorAll('.view').forEach(el => el.classList.remove('on'));
@@ -199,8 +212,12 @@ rule_code: demo-a1b2c3d4,</textarea>
     }
 
     async function loadAll() {
-      const r = await fetch('/api/status').then(x => x.json());
-      cfg = r.config; logs = r.logs || [];
+      const savedTk = localStorage.getItem('afar_token') || '';
+      const inp = document.getElementById('apiTokenInput');
+      if (inp && !inp.value && savedTk) inp.value = savedTk;
+      const r = await apiFetch('/api/status').then(x => x.json());
+      if (!r.ok) { document.getElementById('telPill').textContent = '需填右侧 API Token'; return; }
+      cfg = r.config; logs = r.logs || []; channelHealth = r.channelHealth || {};
       if (r.telemetry) {
         document.getElementById('telPill').textContent = `电量 ${r.telemetry.batteryPercent}% · ${r.telemetry.networkType} ${r.telemetry.signalQuality}`;
       }
@@ -211,7 +228,7 @@ rule_code: demo-a1b2c3d4,</textarea>
     }
 
     const curFlow = () => cfg?.flows?.find(f => f.id === activeFlowId);
-    async function saveFlow(f) { await fetch('/api/flows/save', { method:'POST', body:JSON.stringify(f) }); await loadAll(); }
+    async function saveFlow(f) { await apiFetch('/api/flows/save', { method:'POST', body:JSON.stringify(f) }); await loadAll(); }
 
     function createFlow() {
       const maxOrd = Math.max(0, ...(cfg.flows || []).map(f => f.ruleOrder || 10));
@@ -240,7 +257,7 @@ rule_code: demo-a1b2c3d4,</textarea>
 
       document.getElementById('nodeChain').innerHTML = f.nodes.map((n, i) => {
         const tr = traces[n.id];
-        const cls = [i===selNodeIdx?'sel':'', n.bypassed?'bypassed':'', tr?(tr.status==='PASS'?'pass':'drop'):''].join(' ');
+        const cls = [i===selNodeIdx?'sel':'', n.bypassed?'bypassed':'', tr?(tr.status==='PASS'?'pass':(tr.status==='HOLD'?'hold':'drop')):''].join(' ');
         const pStr = Object.entries(n.params||{}).filter(([,v])=>v).map(([k,v])=>`${k}=${v}`).join(' | ');
         return (i>0?'<div class="arrow">↓</div>':'') + `
           <div class="card ${cls}" onclick="selNodeIdx=${i};renderInspector()">
@@ -249,12 +266,12 @@ rule_code: demo-a1b2c3d4,</textarea>
               <div class="row" style="gap:4px" onclick="event.stopPropagation()">
                 <button class="btn" onclick="moveNode(${i},-1)">↑</button>
                 <button class="btn" onclick="moveNode(${i},1)">↓</button>
-                <button class="btn" onclick="toggleBypass(${i})">${n.bypassed?'启用':'旁路'}</button>
+                <button class="btn" onclick="toggleBypass(${i})">${n.bypassed?'恢复':'临时跳过'}</button>
                 <button class="btn btn-r" onclick="delNode(${i})">删</button>
               </div>
             </div>
             <div style="font-size:11px;color:var(--mut);font-family:monospace;margin-top:6px">${pStr || n.type}</div>
-            ${tr ? `<div style="font-size:11px;margin-top:6px;color:${tr.status==='PASS'?'var(--grn)':'var(--red)'}">${tr.status}: ${tr.note}</div>` : ''}
+            ${tr ? `<div style="font-size:11px;margin-top:6px;color:${tr.status==='PASS'?'var(--grn)':(tr.status==='HOLD'?'var(--amb)':'var(--red)')}">${tr.status}: ${tr.note}</div>` : ''}
           </div>`;
       }).join('');
       renderInspector();
@@ -291,15 +308,15 @@ rule_code: demo-a1b2c3d4,</textarea>
 
     async function runFlowTest() {
       const f = curFlow(); if (!f) return;
-      const r = await fetch('/api/flows/test', { method:'POST', body:JSON.stringify({ flowId:f.id, sample:document.getElementById('sampleMsg').value }) }).then(x=>x.json());
+      const r = await apiFetch('/api/flows/test', { method:'POST', body:JSON.stringify({ flowId:f.id, sample:document.getElementById('sampleMsg').value }) }).then(x=>x.json());
       if (!r.ok) return;
       traces = {}; (r.result.traces||[]).forEach(t => traces[t.nodeId] = t);
       document.getElementById('testPreview').textContent = (r.result.passed?'✓ 通过\n':'× 拦截\n') + r.result.finalTitle + '\n---\n' + r.result.finalBody;
       renderFlows();
     }
 
-    async function exportDsl() { const r = await fetch('/api/dsl/export?flowId=' + encodeURIComponent(activeFlowId)).then(x=>x.json()); document.getElementById('dslBox').value = r.dsl || ''; document.getElementById('dslStatus').textContent = '已导出'; }
-    async function importDsl() { const r = await fetch('/api/dsl/import', { method:'POST', body:JSON.stringify({ dsl:document.getElementById('dslBox').value, flowId:activeFlowId }) }).then(x=>x.json()); document.getElementById('dslStatus').textContent = r.ok ? '✓ 已生成节点' : ('× ' + r.error); if (r.ok) loadAll(); }
+    async function exportDsl() { const r = await apiFetch('/api/dsl/export?flowId=' + encodeURIComponent(activeFlowId)).then(x=>x.json()); document.getElementById('dslBox').value = r.dsl || ''; document.getElementById('dslStatus').textContent = '已导出'; }
+    async function importDsl() { const r = await apiFetch('/api/dsl/import', { method:'POST', body:JSON.stringify({ dsl:document.getElementById('dslBox').value, flowId:activeFlowId }) }).then(x=>x.json()); document.getElementById('dslStatus').textContent = r.ok ? '✓ 已生成节点' : ('× ' + r.error); if (r.ok) loadAll(); }
 
     function renderChannels() {
       document.getElementById('channelGrid').innerHTML = (cfg?.channels||[]).map((ch, idx) => `
@@ -309,8 +326,8 @@ rule_code: demo-a1b2c3d4,</textarea>
           <button class="btn btn-g" onclick="testChannel(${idx})">▶ 测试连通性</button>
         </div>`).join('');
     }
-    async function testChannel(idx) { const r = await fetch('/api/channels/test', { method:'POST', body:JSON.stringify(cfg.channels[idx]) }).then(x=>x.json()); alert(r.ok ? '✓ 测试发送成功' : ('× 失败: ' + r.msg)); }
-    function newChannel() { const url = prompt('输入 Bark URL:'); if (!url) return; fetch('/api/channels/save', { method:'POST', body:JSON.stringify({ id:Math.random().toString(36).slice(2,10), name:'Bark 通道', type:'BARK', enabled:true, settings:{ url, group:'彼信' } }) }).then(loadAll); }
+    async function testChannel(idx) { const r = await apiFetch('/api/channels/test', { method:'POST', body:JSON.stringify(cfg.channels[idx]) }).then(x=>x.json()); alert(r.ok ? '✓ 测试发送成功' : ('× 失败: ' + r.msg)); }
+    function newChannel() { const url = prompt('输入 Bark URL:'); if (!url) return; apiFetch('/api/channels/save', { method:'POST', body:JSON.stringify({ id:Math.random().toString(36).slice(2,10), name:'Bark 通道', type:'BARK', enabled:true, settings:{ url, group:'彼信' } }) }).then(loadAll); }
 
     function renderWol() {
       document.getElementById('wolSavedGrid').innerHTML = (cfg?.wolDevices||[]).map(d => `
@@ -321,7 +338,7 @@ rule_code: demo-a1b2c3d4,</textarea>
     }
     async function scanLanFromWeb() {
       document.getElementById('wolStatus').textContent = '正在扫描手机所在局域网...';
-      const r = await fetch('/api/wol/scan').then(x=>x.json());
+      const r = await apiFetch('/api/wol/scan').then(x=>x.json());
       document.getElementById('wolStatus').textContent = `扫描完成，共发现 ${(r.devices||[]).length} 台在线设备`;
       document.getElementById('wolDiscGrid').innerHTML = (r.devices||[]).map(d => `
         <div class="card">
@@ -332,11 +349,11 @@ rule_code: demo-a1b2c3d4,</textarea>
     }
     async function saveWolWeb(name, mac, ip, bcast) {
       const m = mac || prompt(`请输入 ${name} (${ip}) 的 MAC 地址:`); if (!m) return;
-      await fetch('/api/wol/save', { method:'POST', body:JSON.stringify({ id:Math.random().toString(36).slice(2,10), name, mac:m, hostIp:ip, broadcastIp:bcast, port:9 }) });
+      await apiFetch('/api/wol/save', { method:'POST', body:JSON.stringify({ id:Math.random().toString(36).slice(2,10), name, mac:m, hostIp:ip, broadcastIp:bcast, port:9 }) });
       loadAll();
     }
     async function wakeWeb(mac, bcast, ip) {
-      const r = await fetch('/api/wol/wake', { method:'POST', body:JSON.stringify({ mac, broadcastIp:bcast, hostIp:ip }) }).then(x=>x.json());
+      const r = await apiFetch('/api/wol/wake', { method:'POST', body:JSON.stringify({ mac, broadcastIp:bcast, hostIp:ip }) }).then(x=>x.json());
       document.getElementById('wolStatus').textContent = (r.ok ? '✓ ' : '× ') + r.msg + (r.online ? ' | Ping 在线' : '');
     }
 
@@ -349,8 +366,8 @@ rule_code: demo-a1b2c3d4,</textarea>
     }
 
     function renderKeywords() { document.getElementById('kwGrid').innerHTML = (cfg?.keywords||[]).map(k => `<div class="card"><strong>${k.name}</strong><div style="font-size:11px;color:var(--mut);font-family:monospace;margin-top:4px">${k.value}</div></div>`).join(''); }
-    async function addKeyword() { const name=document.getElementById('kwName').value.trim(), value=document.getElementById('kwVal').value.trim(); if(!name||!value)return; await fetch('/api/keywords/save',{method:'POST',body:JSON.stringify({id:Math.random().toString(36).slice(2,10),name,value,group:'自定义'})}); document.getElementById('kwName').value=''; document.getElementById('kwVal').value=''; loadAll(); }
-    async function runJsOnPhone() { document.getElementById('jsOut').textContent='正在手机端执行...'; const r=await fetch('/api/scripts/run',{method:'POST',body:JSON.stringify({script:document.getElementById('jsEditor').value})}).then(x=>x.json()); document.getElementById('jsOut').textContent=(r.ok?'✓ 成功\n':'× 失败: '+r.error+'\n')+(r.logs||[]).join('\n')+(r.output?'\n返回值: '+r.output:''); }
+    async function addKeyword() { const name=document.getElementById('kwName').value.trim(), value=document.getElementById('kwVal').value.trim(); if(!name||!value)return; await apiFetch('/api/keywords/save',{method:'POST',body:JSON.stringify({id:Math.random().toString(36).slice(2,10),name,value,group:'自定义'})}); document.getElementById('kwName').value=''; document.getElementById('kwVal').value=''; loadAll(); }
+    async function runJsOnPhone() { document.getElementById('jsOut').textContent='正在手机端执行...'; const r=await apiFetch('/api/scripts/run',{method:'POST',body:JSON.stringify({script:document.getElementById('jsEditor').value})}).then(x=>x.json()); document.getElementById('jsOut').textContent=(r.ok?'✓ 成功\n':'× 失败: '+r.error+'\n')+(r.logs||[]).join('\n')+(r.output?'\n返回值: '+r.output:''); }
     function renderLogs() {
       const colors={APP:'#1DB954',FLOW:'#1DB954',SMS:'#38BDF8',CALL:'#F59E0B',SCRIPT:'#A855F7',WATCHDOG:'#EF4444'};
       const list=logs.filter(l=>logCat==='ALL'||(logCat==='APP'?(l.category==='APP'||l.category==='FLOW'):l.category===logCat));

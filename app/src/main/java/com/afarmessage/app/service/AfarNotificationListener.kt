@@ -28,7 +28,8 @@ import java.util.concurrent.ConcurrentHashMap
 class AfarNotificationListener : NotificationListenerService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val fullTextMutex = Mutex()
+    // Short-term 60s content-hash idempotent filter preventing duplicate feeding of recent chat bubbles
+    private val recentFullTextHashes = ConcurrentHashMap<String, Long>()
 
     override fun onListenerConnected() {
         super.onListenerConnected()
@@ -131,7 +132,7 @@ class AfarNotificationListener : NotificationListenerService() {
             }
             if (fullTextFlows.isEmpty()) return@launch
 
-            fullTextMutex.withLock {
+            com.afarmessage.app.engine.AutomationLocks.fullTextMutex.withLock {
                 val a11y = AfarAccessibilityService.instance
                 if (a11y == null) {
                     val code = com.afarmessage.app.model.ErrorCodes.E2001_FULLTEXT_A11Y_MISSING
@@ -164,11 +165,12 @@ class AfarNotificationListener : NotificationListenerService() {
 
                     // Short-poll every 250ms up to 2500ms instead of fixed delay(1400)
                     val nodeId = fullTextFlows.first().fullTextNodeId.ifBlank { "com.tencent.wework:id/iud" }
+                    val maxRecent = fullTextFlows.maxOf { it.safeFullTextMaxRecent() }
                     var texts: List<String> = emptyList()
                     val deadline = System.currentTimeMillis() + 2500L
                     while (System.currentTimeMillis() < deadline) {
                         delay(250L)
-                        texts = a11y.readRecentTextsById(nodeId, maxRecent = 3)
+                        texts = a11y.readRecentTextsById(nodeId, maxRecent = maxRecent)
                         if (texts.isNotEmpty()) break
                     }
 
@@ -176,7 +178,14 @@ class AfarNotificationListener : NotificationListenerService() {
                         val code = com.afarmessage.app.model.ErrorCodes.E2002_FULLTEXT_NODE_TIMEOUT
                         ConfigRepository.addLog(LogEntry(category = "APP", title = "长文抓取超时 [$code]", detail = "2.5秒内未找到控件 $nodeId", success = false, errorCode = code))
                     } else {
+                        val now = System.currentTimeMillis()
+                        // Evict entries older than 60s
+                        recentFullTextHashes.entries.removeIf { now - it.value > 60_000L }
                         for (fullText in texts) {
+                            val hash = "$pkg:${fullText.hashCode()}:${fullText.length}"
+                            val prevAt = recentFullTextHashes[hash]
+                            if (prevAt != null && now - prevAt < 60_000L) continue
+                            recentFullTextHashes[hash] = now
                             DagExecutor.dispatchIncoming(
                                 baseMsg.copy(
                                     sourceType = SourceType.APP_FULLTEXT,

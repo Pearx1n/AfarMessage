@@ -90,6 +90,18 @@ object DagExecutor {
                     traceJson = traceSummary
                 )
             )
+        } else if (result.held) {
+            val holdNote = result.traces.lastOrNull { it.status == "HOLD" }?.note ?: "已暂存等待关联配对"
+            ConfigRepository.addLog(
+                LogEntry(
+                    category = logCat,
+                    title = "#${flow.ruleOrder} ${flow.name} [等待配对中]",
+                    detail = holdNote,
+                    success = true,
+                    rawMessage = message.body,
+                    traceJson = traceSummary
+                )
+            )
         } else if (errTraces.isNotEmpty()) {
             val code = if (errTraces.any { it.nodeType == NodeType.OUTPUT_CHANNEL }) ErrorCodes.E5001_CHANNEL_NETWORK else ErrorCodes.E4001_NODE_EXEC_ERROR
             ConfigRepository.addLog(
@@ -152,6 +164,19 @@ object DagExecutor {
                     )
                 )
                 if (!flow.continueOnMatch) break
+            } else if (result.held) {
+                val holdNote = result.traces.lastOrNull { it.status == "HOLD" }?.note ?: "已暂存等待关联配对"
+                ConfigRepository.addLog(
+                    LogEntry(
+                        category = logCat,
+                        title = "#${flow.ruleOrder} ${flow.name} [等待配对中]",
+                        detail = holdNote,
+                        success = true,
+                        rawMessage = message.body,
+                        traceJson = traceSummary
+                    )
+                )
+                if (!flow.continueOnMatch) break
             } else if (errTraces.isNotEmpty()) {
                 val isNetErr = errTraces.any { it.nodeType == NodeType.OUTPUT_CHANNEL }
                 val code = if (isNetErr) ErrorCodes.E5001_CHANNEL_NETWORK else ErrorCodes.E4001_NODE_EXEC_ERROR
@@ -191,10 +216,11 @@ object DagExecutor {
         if (message.extraVars.isNotEmpty()) vars.putAll(message.extraVars)
         val sentChannels = mutableListOf<String>()
         var passed = true
+        var held = false
 
         // Partition leading condition nodes (Section ②) so conditionLogic == "ANY" (或) works cleanly
         fun isConditionType(t: NodeType) = t in setOf(
-            NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_TIME_WINDOW, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT
+            NodeType.FILTER_TAGS, NodeType.FILTER_LOGIC, NodeType.FILTER_REGEX, NodeType.FILTER_IP_CIDR, NodeType.FILTER_TIME_WINDOW, NodeType.FILTER_DEDUP, NodeType.STAT_COUNT
         )
         val leadingCondCount = flow.nodes.takeWhile { isConditionType(it.type) }.size
         val condNodes = flow.nodes.take(leadingCondCount)
@@ -333,6 +359,31 @@ object DagExecutor {
                         true to false
                     }
                 }
+                NodeType.FILTER_IP_CIDR -> {
+                    val rules = node.params["rules"].orEmpty()
+                    val action = (node.params["matchAction"] ?: "INCLUDE").uppercase()
+                    val extractRx = node.params["extractRegex"].orEmpty()
+                    val overlap = node.params["matchSubnetOverlap"] != "false"
+                    val res = IpCidrMatcher.matchText("$currentTitle\n$currentText", rules, extractRx, overlap)
+                    if (res.invalidRules.isNotEmpty()) {
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "ERROR", inputSnapshot, "", "网段/掩码格式无效: ${res.invalidRules.joinToString(", ")}"))
+                        return false to true
+                    }
+                    if (res.matched) {
+                        vars["matched_ips"] = res.matchedIps.joinToString(", ")
+                        vars["matched_cidrs"] = res.matchedCidrs.joinToString(", ")
+                    }
+                    val ok = if (action == "EXCLUDE") !res.matched else res.matched
+                    if (!ok) {
+                        val reason = if (action == "EXCLUDE") "命中屏蔽网段: ${res.matchedCidrs.joinToString()}" else "未命中目标 IP/网段"
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", reason))
+                        false to (action == "EXCLUDE")
+                    } else {
+                        val note = if (action == "EXCLUDE") "未命中屏蔽网段，放行" else "命中 IP(${res.matchedIps.joinToString()}) ∈ ${res.matchedCidrs.joinToString()}"
+                        traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, note))
+                        true to false
+                    }
+                }
                 NodeType.FILTER_TIME_WINDOW -> {
                     val mode = (node.params["mode"] ?: "ALLOW").uppercase() // ALLOW or BLOCK
                     val start = node.params["start"] ?: "08:00"
@@ -434,7 +485,7 @@ object DagExecutor {
         }
 
         if (!passed) {
-            return PipelineRunResult(flow.id, false, currentTitle, currentText, traces, sentChannels)
+            return PipelineRunResult(flow.id, false, false, currentTitle, currentText, traces, sentChannels)
         }
 
         for (node in restNodes) {
@@ -569,6 +620,35 @@ object DagExecutor {
                         traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, "$currentTitle\n---\n$currentText", "模板组装完成"))
                     }
 
+                    NodeType.FILTER_IP_CIDR -> {
+                        val (ok, _) = runConditionNode(node)
+                        if (!ok) {
+                            passed = false
+                            break
+                        }
+                    }
+
+                    NodeType.AGGREGATE_CORRELATE -> {
+                        val aggRes = evaluateAggregateCorrelate(flow.id, node, currentTitle, currentText, vars, dryRun)
+                        when (aggRes.status) {
+                            "PASS" -> {
+                                currentText = aggRes.outputBody
+                                traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, aggRes.note))
+                            }
+                            "HOLD" -> {
+                                passed = false
+                                held = true
+                                traces.add(NodeStepTrace(node.id, node.label, node.type, "HOLD", inputSnapshot, "", aggRes.note))
+                                break
+                            }
+                            else -> {
+                                passed = false
+                                traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", aggRes.note))
+                                break
+                            }
+                        }
+                    }
+
                     NodeType.JS_PROCESS -> {
                         val globalTaskId = node.params["globalTaskId"].orEmpty()
                         val script = if (globalTaskId.isNotBlank()) {
@@ -577,8 +657,20 @@ object DagExecutor {
                             node.params["script"].orEmpty()
                         }
                         if (script.isNotBlank()) {
-                            val res = RhinoJsEngine.runScript(script, currentText, node.label)
+                            val res = RhinoJsEngine.runScript(script, currentText, node.label, dryRun = dryRun)
                             if (!res.success) throw IllegalStateException(res.error)
+                            val trimmed = res.output.trim()
+                            if (trimmed == "__DROP__") {
+                                passed = false
+                                traces.add(NodeStepTrace(node.id, node.label, node.type, "DROP", inputSnapshot, "", "JS 返回 __DROP__ 拦截"))
+                                break
+                            }
+                            if (trimmed == "__HOLD__") {
+                                passed = false
+                                held = true
+                                traces.add(NodeStepTrace(node.id, node.label, node.type, "HOLD", inputSnapshot, "", "JS 返回 __HOLD__ 暂存等待"))
+                                break
+                            }
                             if (res.output.isNotBlank()) currentText = res.output
                         }
                         traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", inputSnapshot, currentText, "JS 执行完成"))
@@ -620,47 +712,48 @@ object DagExecutor {
                     }
 
                     NodeType.OUTPUT_CHANNEL -> {
+                        val dispatchMode = node.params["dispatchMode"]?.uppercase()?.ifBlank { "BROADCAST" } ?: "BROADCAST"
                         val channelIds = splitCsv(node.params["channelIds"])
                         val incBattery = node.params["includeBattery"] == "true"
                         val incSignal = node.params["includeSignal"] == "true"
                         val deviceFooter = telemetry.formatSummary(incBattery, incSignal)
                         val finalBodyToSend = if (deviceFooter.isNotBlank()) "$currentText\n\n$deviceFooter" else currentText
 
-                        val targets = cfg.channels.filter { it.enabled && (channelIds.contains(it.id) || channelIds.contains(it.name)) }
                         val dnd = if (!dryRun && !flow.urgentBypassDnd) activeDndWindow(cfg) else null
-                        if (dryRun) {
-                            sentChannels.addAll(targets.map { it.name })
-                            traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, finalBodyToSend, "试跑目标渠道: ${targets.joinToString { it.name }}"))
-                        } else if (dnd != null && dnd.mode.equals("LOG_ONLY", true)) {
+                        if (dnd != null && dnd.mode.equals("LOG_ONLY", true)) {
                             sentChannels.add("免打扰(仅记日志)")
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, finalBodyToSend, "免打扰时段内仅记日志不推送"))
                         } else if (dnd != null && dnd.mode.equals("QUEUE", true)) {
-                            targets.forEach { ch -> dndBuffer.add(Triple(ch.id, currentTitle, finalBodyToSend)) }
+                            val qIds = if (dispatchMode == "ACTIVE_STANDBY") {
+                                listOfNotNull(node.params["primaryChannelId"]?.takeIf { it.isNotBlank() })
+                            } else channelIds
+                            val qTargets = cfg.channels.filter { it.enabled && (qIds.contains(it.id) || qIds.contains(it.name)) }
+                            qTargets.forEach { ch -> dndBuffer.add(Triple(ch.id, currentTitle, finalBodyToSend)) }
                             sentChannels.add("免打扰(暂存汇总)")
                             traces.add(NodeStepTrace(node.id, node.label, node.type, "PASS", currentText, finalBodyToSend, "免打扰时段内已暂存，结束后汇总推送"))
                         } else {
-                            val silentTargets = if (dnd != null && dnd.mode.equals("SILENT", true)) {
-                                targets.map { ch ->
+                            val effectiveChannels = if (dnd != null && dnd.mode.equals("SILENT", true)) {
+                                cfg.channels.map { ch ->
                                     if (ch.type == ChannelType.BARK) ch.copy(settings = ch.settings + ("level" to "passive")) else ch
                                 }
-                            } else targets
-                            val results = coroutineScope {
-                                silentTargets.map { ch ->
-                                    async {
-                                        val r = ChannelSender.send(ch, currentTitle, finalBodyToSend)
-                                        ch.name to r
-                                    }
-                                }.awaitAll()
-                            }
-                            val okNames = results.filter { it.second.isSuccess }.map { it.first }
-                            val failNotes = results.filter { it.second.isFailure }.map { "${it.first}:${it.second.exceptionOrNull()?.message}" }
-                            sentChannels.addAll(okNames)
+                            } else cfg.channels
+
+                            // Support matching channel names as well as IDs in BROADCAST mode
+                            val normalizedNode = if (dispatchMode == "BROADCAST" && channelIds.isNotEmpty()) {
+                                val resolvedIds = effectiveChannels
+                                    .filter { it.enabled && (channelIds.contains(it.id) || channelIds.contains(it.name)) }
+                                    .joinToString(",") { it.id }
+                                node.copy(params = node.params + ("channelIds" to resolvedIds))
+                            } else node
+
+                            val res = ChannelFailoverRouter.dispatch(normalizedNode, effectiveChannels, currentTitle, finalBodyToSend, dryRun = dryRun)
+                            sentChannels.addAll(res.sentChannelNames)
                             traces.add(
                                 NodeStepTrace(
                                     node.id, node.label, node.type,
-                                    if (failNotes.isEmpty()) "PASS" else "ERROR",
+                                    if (res.ok) "PASS" else "ERROR",
                                     currentText, finalBodyToSend,
-                                    "成功: ${okNames.joinToString()}" + if (failNotes.isNotEmpty()) " | 失败: ${failNotes.joinToString()}" else ""
+                                    res.note
                                 )
                             )
                         }
@@ -673,7 +766,176 @@ object DagExecutor {
             }
         }
 
-        return PipelineRunResult(flow.id, passed, currentTitle, currentText, traces, sentChannels)
+        return PipelineRunResult(flow.id, passed, held, currentTitle, currentText, traces, sentChannels)
+    }
+
+    private data class AggResult(val status: String, val outputBody: String = "", val note: String = "")
+
+    private suspend fun evaluateAggregateCorrelate(
+        flowId: String,
+        node: FlowNode,
+        currentTitle: String,
+        currentText: String,
+        vars: MutableMap<String, String>,
+        dryRun: Boolean
+    ): AggResult {
+        val p = node.params
+        val groupKeyRegex = p["groupKeyRegex"].orEmpty().trim()
+        val groupKeyWhitelist = p["groupKeyWhitelist"].orEmpty().trim()
+        val whitelistMode = (p["whitelistMode"] ?: "AUTO").uppercase() // AUTO, CIDR
+        val dimensionRegex = p["dimensionRegex"].orEmpty().trim()
+        val valueRegex = p["valueRegex"].orEmpty().trim()
+        val windowSeconds = (p["windowSeconds"]?.toIntOrNull() ?: 180).coerceAtLeast(0)
+        val triggerMode = (p["triggerMode"] ?: "VALUE_DIFF").uppercase()
+        val targetValue = p["targetValue"].orEmpty().trim()
+        val minSources = (p["minSources"]?.toIntOrNull() ?: 2).coerceAtLeast(1)
+        val emitPolicy = (p["emitPolicy"] ?: "MATCH_VALUE").uppercase()
+        val emitOncePerWindow = p["emitOncePerWindow"] != "false"
+
+        val haystack = "$currentTitle\n$currentText"
+
+        // 1. Extract GroupKey & check whitelist
+        val groupKey = if (groupKeyRegex.isBlank()) {
+            "__global__"
+        } else {
+            extractFirstGroup(groupKeyRegex, haystack) ?: return AggResult("DROP", note = "未提取到分组键 ($groupKeyRegex)")
+        }
+
+        if (groupKeyWhitelist.isNotBlank()) {
+            val allowed = if (whitelistMode == "CIDR") {
+                IpCidrMatcher.matchText(groupKey, groupKeyWhitelist).matched
+            } else {
+                val rules = groupKeyWhitelist.split(Regex("""[\r\n|]+""")).map { it.trim() }.filter { it.isNotEmpty() }
+                rules.any { rule ->
+                    when {
+                        rule.startsWith("/") && rule.lastIndexOf('/') > 0 -> compileRegex(rule).containsMatchIn(groupKey)
+                        else -> groupKey.contains(rule, ignoreCase = true)
+                    }
+                }
+            }
+            if (!allowed) {
+                return AggResult("DROP", note = "分组键 [$groupKey] 不在白名单内")
+            }
+        }
+
+        // 2. Extract Dimension & Value
+        val dimension = if (dimensionRegex.isBlank()) {
+            "src_${System.nanoTime()}"
+        } else {
+            extractFirstGroup(dimensionRegex, haystack) ?: "src_${System.nanoTime()}"
+        }
+        val value = if (valueRegex.isBlank()) {
+            "HIT"
+        } else {
+            extractFirstGroup(valueRegex, haystack) ?: return AggResult("DROP", note = "未提取到观测值 ($valueRegex)")
+        }
+
+        val ns = if (dryRun) "test:" else ""
+        val lockKey = "${ns}$flowId:${node.id}:$groupKey"
+        val bucketKey = "${ns}agg:$flowId:${node.id}:$groupKey"
+
+        return com.afarmessage.app.data.StateStore.withKeyLock(lockKey) {
+            val now = System.currentTimeMillis()
+            val bucket = com.afarmessage.app.data.StateStore.getBucket(bucketKey, windowSeconds, now)
+                ?: com.afarmessage.app.data.CorrelationBucket(groupKey = groupKey, windowStartAt = now)
+
+            val prevRecord = bucket.records[dimension]
+            bucket.records[dimension] = com.afarmessage.app.data.DimensionRecord(
+                dimension = dimension,
+                value = value,
+                rawText = currentText,
+                rawTitle = currentTitle,
+                receivedAt = now
+            )
+
+            val triggered = when (triggerMode) {
+                "VALUE_DIFF" -> {
+                    val vals = bucket.records.values.map { it.value }.toSet()
+                    bucket.records.size >= minSources &&
+                        vals.size >= 2 &&
+                        (targetValue.isBlank() || targetValue in vals)
+                }
+                "MIN_SOURCES" -> {
+                    val matched = bucket.records.values.count { targetValue.isBlank() || it.value == targetValue }
+                    matched >= minSources
+                }
+                "VALUE_CHANGE" -> {
+                    prevRecord != null && prevRecord.value != value &&
+                        (targetValue.isBlank() || value == targetValue)
+                }
+                else -> false
+            }
+
+            if (!triggered) {
+                com.afarmessage.app.data.StateStore.saveBucket(bucketKey, bucket, windowSeconds, now)
+                val summary = bucket.records.entries.joinToString(", ") { "${it.key}=${it.value.value}" }
+                return@withKeyLock AggResult("HOLD", note = "已暂存等待关联 [$groupKey] 当前: $summary")
+            }
+
+            // Select target records according to emitPolicy + targetValue
+            val targetRecords = when (emitPolicy) {
+                "MATCH_VALUE" -> {
+                    val matched = if (targetValue.isNotBlank()) {
+                        bucket.records.values.filter { it.value == targetValue }
+                    } else listOfNotNull(bucket.records[dimension])
+                    matched.ifEmpty { listOfNotNull(bucket.records[dimension]) }
+                }
+                "MERGE_SUMMARY" -> {
+                    if (targetValue.isNotBlank()) {
+                        bucket.records.values.filter { it.value == targetValue }.ifEmpty { bucket.records.values.toList() }
+                    } else bucket.records.values.toList()
+                }
+                else -> listOfNotNull(bucket.records[dimension]) // LATEST
+            }
+
+            if (emitOncePerWindow && bucket.emittedCount > 0) {
+                com.afarmessage.app.data.StateStore.saveBucket(bucketKey, bucket, windowSeconds, now)
+                return@withKeyLock AggResult("DROP", note = "当前窗口已触发过推送，跳过重复")
+            }
+
+            val toEmit = targetRecords.filter { it.dimension !in bucket.emittedDimensions }
+            if (toEmit.isEmpty()) {
+                com.afarmessage.app.data.StateStore.saveBucket(bucketKey, bucket, windowSeconds, now)
+                return@withKeyLock AggResult("DROP", note = "目标维度均已推送过")
+            }
+
+            bucket.emittedCount += 1
+            toEmit.forEach { bucket.emittedDimensions.add(it.dimension) }
+            com.afarmessage.app.data.StateStore.saveBucket(bucketKey, bucket, windowSeconds, now)
+
+            val aggSummary = bucket.records.entries.joinToString(" | ") { "${it.key}=${it.value.value}" }
+            val finalBody = when (emitPolicy) {
+                "MATCH_VALUE" -> toEmit.joinToString("\n\n---\n\n") { it.rawText }
+                "MERGE_SUMMARY" -> "【跨源聚合命中】$groupKey\n状态对比：$aggSummary\n\n" +
+                    toEmit.joinToString("\n\n---\n\n") { it.rawText }
+                else -> currentText
+            }
+
+            vars["agg_key"] = groupKey
+            vars["agg_summary"] = aggSummary
+            vars["agg_count"] = bucket.records.size.toString()
+            vars["agg_dims"] = toEmit.joinToString(",") { it.dimension }
+
+            AggResult("PASS", outputBody = finalBody, note = "聚合命中: $aggSummary")
+        }
+    }
+
+    /**
+     * Supports BOTH beginner-friendly plain field names (e.g. "订单号", "状态")
+     * and advanced custom regexes (e.g. "url:\s*([^,\s]+)").
+     */
+    private fun extractFirstGroup(pattern: String, text: String): String? {
+        val trimmed = pattern.trim()
+        if (trimmed.isEmpty()) return null
+        val looksLikeRegex = trimmed.any { it in "()[]\\^\$*+?|/" }
+        val rx = if (looksLikeRegex) {
+            compileRegex(trimmed)
+        } else {
+            Regex("""${Regex.escape(trimmed)}\s*[:：=]\s*([^\r\n,，;；]+)""", RegexOption.IGNORE_CASE)
+        }
+        val m = rx.find(text) ?: return null
+        val g = if (m.groupValues.size > 1) m.groupValues[1] else m.value
+        return g.trim().takeIf { it.isNotEmpty() }
     }
 
     private fun compileRegex(raw: String): Regex {
